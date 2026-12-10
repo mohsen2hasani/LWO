@@ -312,7 +312,7 @@ lwo-switch list              # show relays, mark the active one, show handshake 
 lwo-switch use 185.65.134.82 # switch to a specific relay (and verify the handshake)
 lwo-switch next              # rotate to the next relay in the list
 lwo-switch check             # exit 0 if the tunnel is healthy
-lwo-switch failover          # if the tunnel is stale, try relays until one connects
+lwo-switch failover          # if the tunnel is stale or passes no data, try relays until one works
 ```
 
 A switch updates the proxy (`server`/`server_pubkey`/`server_port`), the kernel WireGuard
@@ -320,7 +320,8 @@ peer key, and the `/32` relay-bypass route in one step, then restarts and checks
 
 **Automatic failover (built-in).** Set `lwo.main.failover='1'` (or tick **Auto failover** in
 LuCI). The `lwo-failover` service then checks the tunnel every `failover_interval` seconds and,
-if the handshake is stale, walks the `peer` list in order until one connects — no cron needed:
+if the handshake is stale or no data passes (a ping to `10.64.0.1`, then `1.1.1.1`, through the
+tunnel), walks the `peer` list in order until one handshakes and passes data — no cron needed:
 ```sh
 uci set lwo.main.failover='1'
 uci set lwo.main.failover_interval='120'

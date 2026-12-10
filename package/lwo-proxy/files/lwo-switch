@@ -87,16 +87,19 @@ apply() { # ip key port [stage]
 		# and it must reach the new proxy, not the one being restarted (else a ~5s retry).
 		/etc/init.d/lwo restart
 		sleep 1
+		# Remove the same relay too: a kept peer keeps its session, so no new handshake would
+		# show up and verify would fail on a working relay.
 		for p in $(wg show "$WG_IFACE" peers); do
-			[ "$p" = "$2" ] || wg set "$WG_IFACE" peer "$p" remove
+			wg set "$WG_IFACE" peer "$p" remove
 		done
 		wg set "$WG_IFACE" peer "$2" endpoint "127.0.0.1:${lport:-51820}" \
 			allowed-ips "$aips" ${ka:+persistent-keepalive "$ka"}
 		[ -n "$via" ] && [ -n "$old_ip" ] && [ "$old_ip" != "$1" ] && ip route del "$old_ip/32" 2>/dev/null
 		# Let netifd pick up the committed bypass route, or it re-adds the OLD relay's /32 on the
 		# next WAN reconnect and the proxy loops into the tunnel. A peer-only change does not
-		# restart wg_mullvad (netifd only diffs interface sections).
-		[ "$4" = stage ] || ubus call network reload
+		# restart wg_mullvad (netifd only diffs interface sections). Same relay: route unchanged,
+		# skip the reload (it can briefly reload Wi-Fi, including a Wi-Fi uplink).
+		[ "$4" = stage ] || [ "$old_ip" = "$1" ] || ubus call network reload
 	else
 		ifup "$WG_IFACE"
 		/etc/init.d/lwo restart
@@ -112,6 +115,17 @@ verify() {
 		i=$((i + 1)); sleep 1
 	done
 	msg "no handshake within ${HS_MAX}s"
+	return 1
+}
+
+# Some relays (or ISP paths) handshake but pass no data, which a handshake check never
+# notices. Ping through the tunnel: Mullvad's in-tunnel DNS, then a public address.
+data_ok() {
+	local t
+	for t in 10.64.0.1 1.1.1.1; do
+		ping -I "$WG_IFACE" -c 3 -W 2 "$t" >/dev/null 2>&1 && return 0
+	done
+	msg "handshake OK but no data passes"
 	return 1
 }
 
@@ -140,10 +154,14 @@ failover() {
 	local age
 	busy && { msg "relay update running; no action"; return 0; }
 	age="$(handshake_age)"
-	[ "$age" -lt "$HS_MAX" ] && { msg "healthy (${age}s ago); no action"; return 0; }
-	msg "tunnel stale (${age}s ago); trying relays in order..."
+	if [ "$age" -lt "$HS_MAX" ]; then
+		data_ok && { msg "healthy (${age}s ago); no action"; return 0; }
+		msg "tunnel passes no data; trying relays in order..."
+	else
+		msg "tunnel stale (${age}s ago); trying relays in order..."
+	fi
 	for ip in $(peer_ips); do
-		apply $(find_peer "$ip") && verify && { msg "failed over to $ip"; return 0; }
+		apply $(find_peer "$ip") && verify && data_ok && { msg "failed over to $ip"; return 0; }
 	done
 	msg "all relays failed"
 	# Optional: search the configured country/region again and, if nothing works there, the

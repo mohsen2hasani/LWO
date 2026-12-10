@@ -115,8 +115,8 @@ checking the handshake:
 lwo-switch list | use <ip> | next | check | failover
 ```
 
-`failover` is a no-op while the tunnel is healthy and otherwise rotates through `peer` until
-one handshakes — wire it to cron (`*/2 * * * * /usr/sbin/lwo-switch failover`) for automatic
+`failover` is a no-op while the tunnel is healthy (fresh handshake and data passes) and otherwise
+rotates through `peer` until one handshakes and passes data — wire it to cron (`*/2 * * * * /usr/sbin/lwo-switch failover`) for automatic
 recovery. In LuCI the relays are a multi-row **Relays** field with Switch / Next / Failover
 buttons. Get relay `IP`+`key` from `https://api.mullvad.net/app/v1/relays`.
 
