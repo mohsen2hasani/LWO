@@ -32,9 +32,11 @@ jobs:
         run: cargo test --locked
 
   package:
-    name: OpenWrt package (${{ matrix.arch }})
+    name: OpenWrt package (${{ matrix.arch }}, ${{ matrix.openwrt }})
     runs-on: ubuntu-latest
     needs: rust
+    # Snapshot is an early warning: upstream changes there must not block a PR.
+    continue-on-error: ${{ matrix.openwrt == 'snapshot' }}
     # Skip the ~2h SDK build on plain pushes to main (releases build via
     # publish.yml on a tag). Still runs on pull requests and manual dispatch.
     if: github.event_name != 'push'
@@ -44,6 +46,10 @@ jobs:
         arch:
           # Target: Google Wifi AC-1304 (Cortex-A7 + NEON/VFPv4)
           - arm_cortex-a7_neon-vfpv4
+        openwrt:
+          # The release that publish.yml builds with; keep them the same.
+          - 25.12.6
+          - snapshot
     steps:
       - uses: actions/checkout@v5
 
@@ -63,10 +69,10 @@ jobs:
       - name: Build packages with the OpenWrt SDK
         uses: openwrt/gh-action-sdk@main
         env:
-          ARCH: ${{ matrix.arch }}
+          # The SDK image tag; without a version it is the snapshot.
+          ARCH: ${{ matrix.arch }}${{ matrix.openwrt != 'snapshot' && format('-{0}', matrix.openwrt) || '' }}
           FEEDNAME: lwo
           PACKAGES: lwo-proxy luci-app-mullvad-lwo
-          # The SDK builds rust/host as a build-dep of lwo-proxy.
           NO_REFRESH_CHECK: 1
 
       - name: Collect our packages only
@@ -76,9 +82,13 @@ jobs:
           find bin/ \( -name 'lwo-proxy[-_]*' -o -name 'luci-app-mullvad-lwo[-_]*' \) \
             \( -name '*.apk' -o -name '*.ipk' \) -exec cp -v {} artifacts/ \;
           ls -l artifacts/
+          # The SDK action skips a package it can't build and still succeeds.
+          for p in lwo-proxy luci-app-mullvad-lwo; do
+            ls artifacts/$p[-_]* >/dev/null || { echo "::error::$p was not built"; exit 1; }
+          done
 
       - uses: actions/upload-artifact@v7
         with:
-          name: packages-${{ matrix.arch }}
+          name: packages-${{ matrix.arch }}-${{ matrix.openwrt }}
           path: artifacts/*
-          if-no-files-found: warn
+          if-no-files-found: error

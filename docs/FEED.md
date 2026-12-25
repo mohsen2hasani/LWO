@@ -57,7 +57,8 @@ apk del luci-app-mullvad-lwo lwo-proxy
 ## For maintainers — publishing the feed
 
 The `.github/workflows/publish.yml` workflow builds a **signed** feed and deploys it to
-GitHub Pages. Under the hood it runs `openwrt/gh-action-sdk` with `INDEX=1` and the
+GitHub Pages. Under the hood it runs `openwrt/gh-action-sdk` (the release SDK set in `OPENWRT`;
+keep it the same as in `ci.yml`) with `INDEX=1` and the
 `APK_PRIVATE_KEY` secret (the SDK writes it to `private-key.pem`, builds with
 `CONFIG_SIGNED_PACKAGES=y`, and `make package/index` produces a signed index).
 

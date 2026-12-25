@@ -18,13 +18,22 @@ PKG_MAINTAINER:=mohsen2hasani <mohsen2hasani@users.noreply.github.com>
 PKG_LICENSE:=GPL-3.0-or-later
 PKG_LICENSE_FILES:=LICENSE.md
 
-PKG_BUILD_DEPENDS:=rust/host
 PKG_BUILD_PARALLEL:=1
 
+# Newer OpenWrt has Rust in the build system; up to 25.12 it is a package in the
+# packages feed. Support both.
+RUST_IN_TREE:=$(wildcard $(INCLUDE_DIR)/rust-package.mk)
+ifeq ($(RUST_IN_TREE),)
+  PKG_BUILD_DEPENDS:=rust/host
+endif
+# Link libstd statically, so the package doesn't depend on libstd-rust.
+RUST_PREFER_DYNAMIC:=0
+
 include $(INCLUDE_DIR)/package.mk
-# Absolute path works both in a standalone custom feed and inside the SDK.
-# For an openwrt/packages PR, the in-tree convention is: include ../../lang/rust/rust-package.mk
-include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
+include $(or $(RUST_IN_TREE),$(TOPDIR)/feeds/packages/lang/rust/rust-package.mk)
+# The in-tree version defaults to --offline and expects a vendor tarball. This
+# package has none: cargo fetches the crates, pinned by Cargo.lock.
+CARGO_PKG_ARGS:=--locked
 
 # Copy the crate from <repo>/lwo-proxy (two dirs up from this package dir in the
 # feed) into the build dir, instead of downloading a source tarball.
@@ -39,7 +48,7 @@ define Package/lwo-proxy
   SUBMENU:=VPN
   TITLE:=Mullvad LWO obfuscation proxy for WireGuard
   URL:=https://github.com/mohsen2hasani/LWO
-  DEPENDS:=$(RUST_ARCH_DEPENDS)
+  DEPENDS:=$(or $(RUST_PKG_DEPENDS),$(RUST_ARCH_DEPENDS))
 endef
 
 define Package/lwo-proxy/description
