@@ -1,17 +1,19 @@
 #!/bin/sh /etc/rc.common
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Background watcher that auto-fails-over the LWO tunnel across the configured
-# relays. Runs only when lwo.main.failover='1'. Managed by procd.
+# relays and rotates a blocked exit IP. Runs only when lwo.main.failover or
+# lwo.main.auto_rotate is '1'. Managed by procd.
 
 USE_PROCD=1
 START=95
 STOP=01
 
 start_service() {
-	local enabled
+	local enabled rotate
 	config_load lwo
 	config_get_bool enabled main failover 0
-	[ "$enabled" = "1" ] || return 0
+	config_get_bool rotate main auto_rotate 0
+	[ "$enabled$rotate" != 00 ] || return 0
 
 	procd_open_instance
 	procd_set_param command /usr/sbin/lwo-switch watch

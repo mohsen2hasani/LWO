@@ -118,6 +118,36 @@ method_update() {
 	json_dump
 }
 
+# rotate / test take longer than an rpc call may block: run them detached.
+method_background() {
+	( /usr/sbin/lwo-switch "$1" 2>&1 | logger -t lwo-switch ) </dev/null >/dev/null 2>&1 &
+	json_init
+	json_add_boolean success 1
+	json_dump
+}
+
+method_rotation() { # last test of the live exit, see access_live in lwo-switch
+	local ts="" relay="" ip="" verdict="" sites="" pid busy=0 site next
+	pid="$(cat /var/run/lwo-update.pid 2>/dev/null)"
+	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && busy=1
+	[ -s /tmp/lwo-access.last ] && read -r ts relay ip verdict sites < /tmp/lwo-access.last
+	next="$(cat /tmp/lwo-access.ts 2>/dev/null)"
+	json_init
+	json_add_int now "$(date +%s)"
+	json_add_boolean busy "$busy"
+	json_add_boolean watching "$(pgrep -f '/usr/sbin/lwo-switch watch' >/dev/null && echo 1 || echo 0)"
+	json_add_string active "$(uci -q get lwo.main.server)"
+	json_add_int tested "${ts:-0}"
+	json_add_int last_check "${next:-0}"
+	json_add_string relay "$relay"
+	json_add_string exit_ip "$ip"
+	json_add_string verdict "$verdict"
+	json_add_array sites
+	for site in $sites; do json_add_string "" "$site"; done
+	json_close_array
+	json_dump
+}
+
 case "$1" in
 	list)
 		json_init
@@ -130,6 +160,9 @@ case "$1" in
 		json_add_object "next"; json_close_object
 		json_add_object "failover"; json_close_object
 		json_add_object "countries"; json_close_object
+		json_add_object "rotation"; json_close_object
+		json_add_object "rotate"; json_close_object
+		json_add_object "test"; json_close_object
 		json_add_object "update"; json_add_string "country" ""; json_close_object
 		json_dump
 		;;
@@ -144,6 +177,9 @@ case "$1" in
 			next)     method_lwo_switch next ;;
 			failover) method_lwo_switch failover ;;
 			countries) method_countries ;;
+			rotation) method_rotation ;;
+			rotate)   method_background rotate ;;
+			test)     method_background test ;;
 			update)   method_update ;;
 			*)        echo '{}' ;;
 		esac

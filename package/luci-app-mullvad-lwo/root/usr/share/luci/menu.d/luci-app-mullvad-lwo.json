@@ -15,6 +15,11 @@
 		"order": 20,
 		"action": { "type": "view", "path": "lwo/config" }
 	},
+	"admin/services/lwo/rotate": {
+		"title": "IP rotation",
+		"order": 25,
+		"action": { "type": "view", "path": "lwo/rotate" }
+	},
 	"admin/services/lwo/logs": {
 		"title": "Logs",
 		"order": 30,

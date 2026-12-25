@@ -3,13 +3,13 @@
 		"description": "Grant access to Mullvad LWO status and configuration",
 		"read": {
 			"ubus": {
-				"luci.lwo": [ "status", "logs", "countries" ]
+				"luci.lwo": [ "status", "logs", "countries", "rotation" ]
 			},
 			"uci": [ "lwo" ]
 		},
 		"write": {
 			"ubus": {
-				"luci.lwo": [ "start", "stop", "restart", "switch", "next", "failover", "update" ]
+				"luci.lwo": [ "start", "stop", "restart", "switch", "next", "failover", "update", "rotate", "test" ]
 			},
 			"uci": [ "lwo" ]
 		}

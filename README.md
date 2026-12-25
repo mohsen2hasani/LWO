@@ -80,7 +80,7 @@ Either way, the procd services are auto-enabled on install — no `service … e
 **From the shell** (equivalent to the buttons):
 ```sh
 service lwo {start|stop|restart}
-lwo-switch {list | use <ip> | next | check | failover}
+lwo-switch {list | use <ip> | next | rotate | test | check | failover}
 ```
 
 The one thing that's still a one-time CLI step is pointing a WireGuard interface at the proxy
@@ -310,7 +310,8 @@ Then:
 ```sh
 lwo-switch list              # show relays, mark the active one, show handshake age
 lwo-switch use 185.65.134.82 # switch to a specific relay (and verify the handshake)
-lwo-switch next              # rotate to the next relay in the list
+lwo-switch next              # switch to the next relay in the list
+lwo-switch rotate            # same, but only to a relay whose exit IP passes the access check
 lwo-switch check             # exit 0 if the tunnel is healthy
 lwo-switch failover          # if the tunnel is stale or passes no data, try relays until one works
 ```
@@ -398,6 +399,23 @@ device's exit IP, and Mullvad can give your main device a different exit IP on t
 (seen on one relay: 403 for the main device, 200 for the second). Sites that judge by IP
 reputation can block one and not the other, so the result is only exact in **Pause internet**
 mode.
+
+Without `probe_address`, **Second device** mode tests each relay through its SOCKS5 proxy
+instead (`*-wg-socks5-*.relays.mullvad.net`, reachable from inside any Mullvad tunnel, exits
+from that relay). It uses the live tunnel, so nothing is interrupted, but the proxy's exit IP
+is not exactly the one your device gets there.
+
+**Rotate the exit IP** (`lwo-switch rotate`). Moves to the next relay in the list. With the
+access check on, each candidate's exit is tested first through its SOCKS5 proxy while the
+internet stays up, and the real exit IP is checked again after the switch; if that one is
+blocked it goes back and tries the next. `lwo-switch test` only tests the current exit.
+
+The **IP rotation** tab in LuCI does this automatically (`auto_rotate`, off by default): it tests
+the `access_url` sites from the live exit every `access_interval` seconds and rotates when one of
+them blocks it twice in a row. A timeout doesn't count as a block. `rotate_every` also rotates
+every N hours. After `rotate_max_moves` relays that turn out bad after the switch it stays on the
+old one and waits `rotate_backoff` hours. The tab also shows the last result per site and has
+*Test this IP now* and *Change IP now* buttons. It works with auto failover off, too.
 
 **Fall back to any country** (`fallback_any`). If no relay of the chosen country or region
 works (or passes the access check), the update looks for the fastest working relay anywhere
