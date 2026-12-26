@@ -32,8 +32,19 @@ busy() {
 
 # How to reach a relay off-tunnel, built like netifd builds the bypass route from its config:
 # gateway (if any) + the WAN interface's device (PPPoE has no gateway, only pppoe-wan).
+# Without a bypass route (e.g. several uplinks, where its fixed gateway would be wrong), use the
+# main table's best default route outside the tunnel: lwo.init sends the proxy's fwmark there.
+bypass_on() {
+	[ -n "$(uci -q get "network.$BYPASS.interface")" ] && [ "$(uci -q get "network.$BYPASS.disabled")" != 1 ]
+}
 wan_via() {
 	local gw iface dev
+	if ! bypass_on; then
+		ip -4 route show default | awk -v wg="$WG_IFACE" '{ v = d = ""
+			for (i = 2; i < NF; i++) { if ($i == "via") v = "via " $(i + 1) " "; if ($i == "dev") d = $(i + 1) }
+			if (d != "" && d != wg) { print v "dev " d; exit } }'
+		return
+	fi
 	gw="$(uci -q get "network.$BYPASS.gateway")"
 	iface="$(uci -q get "network.$BYPASS.interface")"
 	[ -n "$iface" ] && dev="$(ifstatus "$iface" 2>/dev/null | jsonfilter -q -e '@.l3_device')"
@@ -64,7 +75,8 @@ apply() { # ip key port [stage]
 	local old_ip lport aips ka via p
 	msg "switching to $1:$3"
 	old_ip="$(uci -q get lwo.main.server)"
-	via="$(wan_via)"
+	# only for a configured bypass route: netifd doesn't know about any other /32
+	bypass_on && via="$(wan_via)"
 	uci set lwo.main.server="$1"
 	uci set lwo.main.server_pubkey="$2"
 	uci set lwo.main.server_port="$3"
@@ -127,6 +139,32 @@ data_ok() {
 	done
 	msg "handshake OK but no data passes"
 	return 1
+}
+
+# Right after a switch data_ok alone is too early: some ISP paths pass the first 15-20 pings of a
+# new flow and then cut it. Send more than that (30 in ~6 s), then look again.
+data_lasts() {
+	local i
+	data_ok || return 1
+	for i in 1 2 3 4 5; do ping -I "$WG_IFACE" -c 6 -W 1 1.1.1.1 >/dev/null 2>&1 & done
+	wait
+	data_ok
+}
+
+# Does the tunnel carry IPv6 (address, allowed_ips and route)? Most setups turn IPv6 off.
+has_v6() {
+	ip -6 addr show dev "$WG_IFACE" scope global 2>/dev/null | grep -q inet6 &&
+		wg show "$WG_IFACE" allowed-ips 2>/dev/null | grep -q '[[:space:]]::/0' &&
+		ip -6 route get 2606:4700:4700::1111 2>/dev/null | grep -q "dev $WG_IFACE "
+}
+
+# Any way out other than the tunnel? The fwmark rule may use another table, so look in all.
+uplink_ok() {
+	bypass_on && ifstatus "$(uci -q get "network.$BYPASS.interface")" 2>/dev/null |
+		jsonfilter -q -e '@.up' | grep -q true && return 0
+	ip -4 route show table all | awk -v wg="$WG_IFACE" '$1 == "default" {
+		for (i = 2; i < NF; i++) if ($i == "dev" && $(i + 1) != wg) ok = 1 } END { exit !ok }' ||
+		[ -n "$(ip -4 route show "$(uci -q get lwo.main.server)/32")" ]
 }
 
 use_ip() {
@@ -239,7 +277,7 @@ rotate() {
 		BACK="$cur $(uci -q get lwo.main.server_pubkey) $(uci -q get lwo.main.server_port)"
 		# The proxy exits from another address of the same relay than the tunnel does, so check
 		# the real one after the switch. One site timing out is no reason to leave a relay.
-		if apply $(find_peer "$ip") && verify && data_ok &&
+		if apply $(find_peer "$ip") && verify && data_lasts &&
 			{ [ "$ACCESS" != 1 ] || access_live || [ -z "$ACC_WHY" ]; }; then
 			BACK=""
 			date +%s | tee "$ACC_TS" > "$ROT_TS"
@@ -260,18 +298,20 @@ failover() {
 	local age
 	busy && { msg "relay update running; no action"; return 0; }
 	age="$(handshake_age)"
+	if [ "$age" -lt "$HS_MAX" ] && data_ok; then
+		auto_rotate && return 0
+		msg "healthy (${age}s ago); no action"
+		return 0
+	fi
+	# Without an uplink every relay looks dead: don't walk the list (and write to flash) for that.
+	uplink_ok || { msg "no uplink; no action"; return 0; }
 	if [ "$age" -lt "$HS_MAX" ]; then
-		if data_ok; then
-			auto_rotate && return 0
-			msg "healthy (${age}s ago); no action"
-			return 0
-		fi
 		msg "tunnel passes no data; trying relays in order..."
 	else
 		msg "tunnel stale (${age}s ago); trying relays in order..."
 	fi
 	for ip in $(peer_ips); do
-		apply $(find_peer "$ip") && verify && data_ok && { msg "failed over to $ip"; return 0; }
+		apply $(find_peer "$ip") && verify && data_lasts && { msg "failed over to $ip"; return 0; }
 	done
 	msg "all relays failed"
 	# Optional: search the configured country/region again and, if nothing works there, the
@@ -439,22 +479,28 @@ access_cleanup() {
 }
 
 acc_curl() { # iface curl-args... (traffic is bound to the tunnel interface)
-	local ifc="$1"; shift
-	# -4: the tunnel has no IPv6 address, don't spend the timeout trying it
+	local ifc="$1" v=-4; shift
+	# -4: don't spend the timeout on IPv6 the tunnel doesn't carry. If it does, try it first and
+	# IPv4 when it fails, like browsers do: a site can block one exit address and not the other.
+	[ "$ifc" = "$WG_IFACE" ] && [ -z "$ACC_SOCKS" ] && has_v6 && v="--happy-eyeballs-timeout-ms 3000"
 	# -m 8: in switch mode the internet is down while a relay is checked
-	curl -4 -s -m 8 ${ACC_GZIP:--4} --interface "$ifc" ${ACC_SOCKS:+-x "socks5h://$ACC_SOCKS:1080"} -A "$ACC_UA" -H 'Accept-Language: en-US' "$@"
+	curl $v -s -m 8 ${ACC_GZIP:--s} --interface "$ifc" ${ACC_SOCKS:+-x "socks5h://$ACC_SOCKS:1080"} -A "$ACC_UA" -H 'Accept-Language: en-US' "$@"
 }
 
 access_route() { # uses access_ok's $ifc and $src
+	local src6
 	ip route replace default dev "$ifc" table "$ACC_TABLE" &&
 		ip rule add from "$src" lookup "$ACC_TABLE" priority "$ACC_PRIO" || return 1
 	# PassWall (and similar) redirect the router's own TCP into their proxy unless
 	# mark & 0xff == 0xff; without this every access check answers 000 behind PassWall.
+	src6="$([ "$ifc" = "$WG_IFACE" ] && has_v6 && ip -6 addr show dev "$ifc" scope global |
+		awk '$1 == "inet6" { sub("/.*", "", $2); print $2; exit }')"
 	nft -f - 2>/dev/null <<-NFT
 	table inet lwo_acc {
 		chain out {
 			type route hook output priority mangle; policy accept;
 			ip saddr $src meta mark set mark or 0xff
+			${src6:+ip6 saddr $src6 meta mark set mark or 0xff}
 		}
 	}
 	NFT
@@ -493,7 +539,7 @@ access_ok() { # iface src_ip [socks_ip]
 	ACC_WHY="" ACC_RES="" ACC_IP=""
 	access_cleanup
 	# saves most of the traffic; not every curl build has it
-	[ -n "$ACC_GZIP" ] || { curl -V | grep -q libz && ACC_GZIP=--compressed || ACC_GZIP=-4; }
+	[ -n "$ACC_GZIP" ] || { curl -V | grep -q libz && ACC_GZIP=--compressed || ACC_GZIP=-s; }
 	[ -n "$ACC_SOCKS" ] || access_route || return 1
 	# Any HTTP answer proves data passes (sites rate-limit scripts, e.g. Yahoo answers 429).
 	c=""
@@ -518,7 +564,9 @@ access_ok() { # iface src_ip [socks_ip]
 		case "$c" in
 			403) grep -qi '^cf-mitigated: *challenge' /tmp/lwo-acc.h && r="403-challenge" || { bad=1; ACC_WHY=block; } ;;
 			429) bad=1; ACC_WHY=block ;;
-			000|"") bad=1 ;;
+			000|"") bad=1
+				# Dead tunnel: stop here instead of waiting for every site to time out.
+				[ "$ACC_LIVE" = 1 ] && ! data_ok && { ACC_WHY=nodata; break; } ;;
 		esac
 		{ grep -qiE "$ACC_BLOCK" /tmp/lwo-acc.b 2>/dev/null || echo "${h#*|}" | grep -qiE "$ACC_BLOCK"; } &&
 			{ r="$r-blocked"; bad=1; ACC_WHY=block; }
@@ -699,7 +747,7 @@ update() { # [country | region | all] -> replace lwo.main.peer with the working 
 	SRV="$(uci -q get lwo.main.server)"
 	WAN_VIA="$(wan_via)"
 	# Without it relays can't be probed or ranked over WAN (setups from before 1.2.1 may lack it).
-	[ -n "$WAN_VIA" ] || msg "no bypass route (network.$BYPASS with interface + gateway); relays can't be probed over WAN"
+	[ -n "$WAN_VIA" ] || msg "no WAN route found (network.$BYPASS or a default route); relays can't be probed over WAN"
 	SRV_KEY="$(uci -q get lwo.main.server_pubkey)"
 	SRV_PORT="$(uci -q get lwo.main.server_port)"
 	SRV_OK=1; [ "$(handshake_age)" -lt "$HS_MAX" ] && SRV_OK=0

@@ -322,7 +322,9 @@ peer key, and the `/32` relay-bypass route in one step, then restarts and checks
 **Automatic failover (built-in).** Set `lwo.main.failover='1'` (or tick **Auto failover** in
 LuCI). The `lwo-failover` service then checks the tunnel every `failover_interval` seconds and,
 if the handshake is stale or no data passes (a ping to `10.64.0.1`, then `1.1.1.1`, through the
-tunnel), walks the `peer` list in order until one handshakes and passes data — no cron needed:
+tunnel), walks the `peer` list in order until one handshakes and passes data — no cron needed.
+Some ISP paths pass a new flow's first packets and then cut it, so a relay is only accepted if data
+still passes after 30 more pings (~6 s). Without an uplink it does nothing:
 ```sh
 uci set lwo.main.failover='1'
 uci set lwo.main.failover_interval='120'
@@ -416,6 +418,11 @@ them blocks it twice in a row. A timeout doesn't count as a block. `rotate_every
 every N hours. After `rotate_max_moves` relays that turn out bad after the switch it stays on the
 old one and waits `rotate_backoff` hours. The tab also shows the last result per site and has
 *Test this IP now* and *Change IP now* buttons. It works with auto failover off, too.
+
+**IPv6 in the tunnel** (optional; Step 6 leaves IPv6 off). If the tunnel has an IPv6 address and
+`::/0` is routed into it, the live tunnel opens the sites over IPv6, or over IPv4 when that fails,
+like a browser (the IP rotation tab shows the IPv4 exit address). Tests of other relays (SOCKS5
+proxy, probe device) don't do this.
 
 **Fall back to any country** (`fallback_any`). If no relay of the chosen country or region
 works (or passes the access check), the update looks for the fastest working relay anywhere

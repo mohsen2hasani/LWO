@@ -118,7 +118,7 @@ method_update() {
 	json_dump
 }
 
-# rotate / test take longer than an rpc call may block: run them detached.
+# failover / rotate / test take longer than an rpc call may block: run them detached.
 method_background() {
 	( /usr/sbin/lwo-switch "$1" 2>&1 | logger -t lwo-switch ) </dev/null >/dev/null 2>&1 &
 	json_init
@@ -175,7 +175,7 @@ case "$1" in
 			restart)  method_action restart ;;
 			switch)   method_switch ;;
 			next)     method_lwo_switch next ;;
-			failover) method_lwo_switch failover ;;
+			failover) method_background failover ;;
 			countries) method_countries ;;
 			rotation) method_rotation ;;
 			rotate)   method_background rotate ;;
