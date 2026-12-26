@@ -11,26 +11,6 @@ var callRotation = rpc.declare({ object: 'luci.lwo', method: 'rotation' });
 var callRotate   = rpc.declare({ object: 'luci.lwo', method: 'rotate' });
 var callTest     = rpc.declare({ object: 'luci.lwo', method: 'test' });
 
-// Suggestions for the site list. Pages that answer 403 to everyone don't belong here.
-var SITES = [
-	'https://claude.ai/login',
-	'https://api.anthropic.com/v1/models',
-	'https://gemini.google.com/app',
-	'https://aistudio.google.com/',
-	'https://notebooklm.google.com/',
-	'https://www.google.com/search?q=weather',
-	'https://accounts.google.com/ServiceLogin',
-	'https://www.youtube.com/',
-	'https://mail.google.com/',
-	'https://drive.google.com/',
-	'https://play.google.com/store',
-	'https://www.cloudflare.com/',
-	'https://dash.cloudflare.com/login',
-	'https://developers.cloudflare.com/',
-	'https://community.cloudflare.com/',
-	'https://challenges.cloudflare.com/turnstile/v0/api.js'
-];
-
 function ago(now, ts) {
 	var d = Math.max(0, now - ts);
 	if (d < 60) return _('%d seconds ago').format(d);
@@ -169,11 +149,11 @@ return view.extend({
 		o.retain = true; // switching it off must not forget the values
 
 		o = s.option(form.DynamicList, 'access_url', _('Sites to test'),
-			_('A site blocks the IP if it answers 403, 429 or a "blocked" / "not available in your ' +
+			_('Add the sites that must work for you; without any, the IP only changes on the schedule ' +
+			  'above. A site blocks the IP if it answers 403, 429 or a "blocked" / "not available in your ' +
 			  'country" page, twice in a row. A Cloudflare browser check or a timeout does not count. ' +
 			  'These sites are also used by the access check of <em>Update relay list</em>.'));
-		SITES.forEach(function(u) { o.value(u); });
-		o.placeholder = 'https://claude.ai/login';
+		o.placeholder = 'https://www.example.com/';
 		o.validate = function(section_id, value) {
 			return !value || /^https?:\/\/[^\s]+$/.test(value) || _('Enter a full address, starting with https://');
 		};
