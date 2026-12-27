@@ -298,7 +298,7 @@ optional, defaults to `server_port`):
 uci set lwo.main.wg_interface='wg_mullvad'   # WG sections lwo-switch reconfigures
 uci set lwo.main.wg_peer='wgpeer_mullvad'
 uci set lwo.main.bypass_route='lwo_bypass'
-uci set lwo.main.handshake_max='180'         # tunnel is "down" if older than this
+uci set lwo.main.handshake_max='180'         # an older handshake counts as none
 uci add_list lwo.main.peer='193.32.249.73 hf+klJbIyUoGUaFHgac9W+yriwb9uvSnafDfnmEW9Hc='
 uci add_list lwo.main.peer='185.65.134.82 DVui+5aifNFRIVDjH3v2y+dQ+uwI+HFZOd21ajbEpBo='
 uci commit lwo
@@ -321,11 +321,10 @@ peer key, and the `/32` relay-bypass route in one step, then restarts and checks
 
 **Automatic failover (built-in).** Set `lwo.main.failover='1'` (or tick **Auto failover** in
 LuCI). The `lwo-failover` service then checks the tunnel every `failover_interval` seconds and,
-if no data passes (a ping to `10.64.0.1`, then `1.1.1.1`, through the tunnel), tries the current
-relay again and then the others in order until one handshakes and passes data — no cron needed.
-Some ISP paths pass a new flow's first packets and then cut it, so a relay is only accepted if data
-still passes after 30 more pings (~6 s). When another relay works, the old one gets one more try: if
-it works too, the uplink was the problem and nothing changes. Without an uplink it does nothing:
+if no data passes (a ping to `10.64.0.1`, then `1.1.1.1`, through the tunnel), walks the `peer`
+list in order until one handshakes and passes data — no cron needed. Some ISP paths pass a new
+flow's first packets and then cut it, so a relay is only accepted if data still passes after 30 more
+pings (~6 s). Without an uplink it does nothing:
 ```sh
 uci set lwo.main.failover='1'
 uci set lwo.main.failover_interval='120'
@@ -333,9 +332,12 @@ uci commit lwo
 /etc/init.d/lwo-failover restart
 ```
 
-**Bad relays are remembered.** A relay that went dead, whose exit a site blocked, or that was too
-slow goes to `/etc/lwo/bad` and is tried last for `bad_hours` (24), also after a reboot;
-`lwo-switch list` shows it. On every new connection (boot, another uplink) the watcher checks the
+**Remember bad relays** (`bad_hours`, off by default). A relay that went dead, whose exit a site
+blocked, or that was too slow goes to `/etc/lwo/bad` and is tried last for that many hours, also after
+a reboot; `lwo-switch list` shows it. To be sure that it was the relay and not the uplink, failover
+tries the old relay again before leaving it, which takes 20-40 s longer.
+
+**Check new connections.** On every new connection (boot, another uplink) the watcher checks the
 relay at once instead of waiting for the interval: data, blocked sites (with `auto_rotate`) and, if
 `min_speed` (kbit/s, off by default) is set, a 2 MB download. A relay slower than that is left only
 if another one is fast enough or at least 1.5x faster. With `compare_relays` (off by default) the

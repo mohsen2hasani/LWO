@@ -100,9 +100,13 @@ Relay switching / failover (used by `lwo-switch`, not the daemon):
 | `wg_interface` | string | `wg_mullvad` | WG interface `lwo-switch` reconfigures |
 | `wg_peer` | string | `wgpeer_mullvad` | WG peer section `lwo-switch` reconfigures |
 | `bypass_route` | string | `lwo_bypass` | `/32` relay-bypass route section |
-| `handshake_max` | uint | `180` | Tunnel considered down if handshake older than this (s) |
+| `handshake_max` | uint | `180` | An older handshake counts as none, after a switch and in `check` (s). `failover` looks at data instead |
 | `failover` | bool | `0` | Enable the `lwo-failover` watcher (auto-switch on a dead tunnel) |
 | `failover_interval` | uint | `120` | How often the watcher checks the tunnel (s) |
+| `bad_hours` | uint | `0` | Try a relay that went dead, was blocked or too slow last for this long (h, `0` = off) |
+| `min_speed` | uint | `0` | On a new connection, leave a relay slower than this for a faster one (kbit/s, `0` = off, needs `curl`) |
+| `compare_relays` | uint | `0` | On a new connection, compare this many relays with real downloads and keep the best (`0` = off, needs `curl`) |
+| `speed_url` | list | Cloudflare, Google | Download servers for the two options above; the first that answers is used |
 
 ## Switching relays / failover
 
@@ -115,8 +119,9 @@ checking the handshake:
 lwo-switch list | use <ip> | next | check | failover
 ```
 
-`failover` is a no-op while the tunnel is healthy (fresh handshake and data passes) and otherwise
-rotates through `peer` until one handshakes and passes data — wire it to cron (`*/2 * * * * /usr/sbin/lwo-switch failover`) for automatic
+`failover` is a no-op while data passes through the tunnel. Otherwise it rotates
+through `peer` until one handshakes and passes data (with `bad_hours`: the current relay first, the ones
+in `/etc/lwo/bad` last) — wire it to cron (`*/2 * * * * /usr/sbin/lwo-switch failover`) for automatic
 recovery. In LuCI the relays are a multi-row **Relays** field with Switch / Next / Failover
 buttons. Get relay `IP`+`key` from `https://api.mullvad.net/app/v1/relays`.
 

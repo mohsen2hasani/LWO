@@ -56,16 +56,17 @@ _collect() { PEERS="${PEERS}$1
 "; }
 config_list_foreach main peer _collect
 
-# Relays that let us down are remembered on flash, one "IP TIME REASON" line each (dead, blocked or
+# With bad_hours set, relays that let us down are remembered on flash, one "IP TIME REASON" line each (dead, blocked or
 # slow), and tried last for bad_hours. Not removed: a relay can be bad for a day or on one ISP only.
 BAD=/etc/lwo/bad
-config_get BAD_HOURS main bad_hours 24
+config_get BAD_HOURS main bad_hours 0	# 0 = off: always the order of the list
 
 unmark() { # ip
 	grep -qF "$1 " "$BAD" 2>/dev/null || return 0
 	awk -v i="$1" '$1 != i' "$BAD" > "$BAD.tmp" && mv "$BAD.tmp" "$BAD"
 }
 mark() { # ip reason
+	[ "$BAD_HOURS" -gt 0 ] 2>/dev/null || return 0
 	unmark "$1"
 	mkdir -p "${BAD%/*}" && echo "$1 $(date +%s) $2" >> "$BAD"
 	msg "  $1 marked as $2; tried last for ${BAD_HOURS} h"
@@ -76,7 +77,7 @@ mark() { # ip reason
 peer_ips() { # [good | bad]
 	printf '%s\n' "$PEERS" | awk -v f="$BAD" -v now="$(date +%s)" -v ttl="$((BAD_HOURS * 3600))" -v want="$1" '
 		BEGIN { while ((getline l < f) > 0) { split(l, a, " ")
-			if (now - a[2] < ttl) { bad[a[1]] = 1; order[++n] = a[1] } } }
+			if (ttl > 0 && now - a[2] < ttl) { bad[a[1]] = 1; order[++n] = a[1] } } }
 		$1 == "" { next }
 		$1 in bad { listed[$1] = 1; next }
 		want != "bad" { print $1 }
@@ -177,7 +178,7 @@ data_lasts() {
 	data_ok && web_ok
 }
 
-# Only while checking a new connection (WEB is set): some relays answer pings but carry no TCP. Any
+# Only while checking a new connection with min_speed or compare_relays on (WEB is set): some relays answer pings but carry no TCP. Any
 # HTTP answer will do; the first address needs no DNS.
 web_ok() {
 	local ifc="$WG_IFACE" src u c ACC_SOCKS=""
@@ -440,8 +441,10 @@ keep_staged() {
 # On every new connection (boot, another uplink) don't trust the saved relay: check data, speed and
 # blocked sites at once, and move on if one is bad. Fails until that could be done.
 connect() {
-	local n auto="$AUTO" WEB=1
+	local n auto="$AUTO" WEB=""
 	busy && return 1
+	# no web requests unless one of the options that need them is on
+	{ [ "$MIN_SPEED" -gt 0 ] || [ "$COMPARE" -gt 1 ]; } 2>/dev/null && WEB=1
 	# the tunnel may still be coming up
 	for n in 1 2 3; do data_ok 2>/dev/null && break; done
 	data_lasts 2>/dev/null
@@ -521,7 +524,7 @@ rotate() {
 }
 
 failover() {
-	local ip cur n dead=""
+	local ip ips cur n dead=""
 	busy && { msg "relay update running; no action"; return 0; }
 	# Data decides, not the handshake's age: that jumps when NTP sets the clock after a boot, and a
 	# working tunnel would be dropped.
@@ -536,9 +539,12 @@ failover() {
 	cur="$(uci -q get lwo.main.server)"
 	[ -n "$(find_peer "$cur")" ] || PEERS="$cur $(uci -q get lwo.main.server_pubkey) $(uci -q get lwo.main.server_port)
 $PEERS"
-	for ip in "$cur" $(peer_ips | grep -vxF "$cur"); do
+	ips="$(peer_ips)"
+	# To remember bad relays, be sure that it is the relay: try the current one again first.
+	[ "$BAD_HOURS" -gt 0 ] 2>/dev/null && ips="$cur $(printf '%s\n' "$ips" | grep -vxF "$cur")"
+	for ip in $ips; do
 		if apply $(find_peer "$ip") && verify && data_lasts; then
-			if [ "$ip" != "$cur" ]; then
+			if [ "$ip" != "$cur" ] && [ "$BAD_HOURS" -gt 0 ] 2>/dev/null; then
 				# Did the relay fail, or the uplink for a moment? Ask the old one again.
 				if apply $(find_peer "$cur") && verify && data_lasts; then
 					msg "it was the uplink; back on $cur"

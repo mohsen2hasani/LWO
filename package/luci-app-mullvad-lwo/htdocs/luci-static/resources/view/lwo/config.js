@@ -260,9 +260,11 @@ return view.extend({
 		o.depends('failover', '1');
 
 		o = s.option(form.Value, 'bad_hours', _('Remember bad relays (hours)'),
-			_('A relay that went dead, was blocked by a site or was too slow is tried last for this long.'));
+			_('A relay that went dead, was blocked by a site or was too slow is tried last for this long, ' +
+			  'also after a reboot. Failover then takes 20-40 s longer, to be sure that it was not ' +
+			  'the uplink. 0 keeps the order of the list.'));
 		o.datatype = 'uinteger';
-		o.placeholder = '24';
+		o.placeholder = '0';
 
 		return m.render().then(L.bind(function(mapEl) {
 			var ips = peerIPs();
