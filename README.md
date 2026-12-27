@@ -321,16 +321,26 @@ peer key, and the `/32` relay-bypass route in one step, then restarts and checks
 
 **Automatic failover (built-in).** Set `lwo.main.failover='1'` (or tick **Auto failover** in
 LuCI). The `lwo-failover` service then checks the tunnel every `failover_interval` seconds and,
-if the handshake is stale or no data passes (a ping to `10.64.0.1`, then `1.1.1.1`, through the
-tunnel), walks the `peer` list in order until one handshakes and passes data — no cron needed.
+if no data passes (a ping to `10.64.0.1`, then `1.1.1.1`, through the tunnel), tries the current
+relay again and then the others in order until one handshakes and passes data — no cron needed.
 Some ISP paths pass a new flow's first packets and then cut it, so a relay is only accepted if data
-still passes after 30 more pings (~6 s). Without an uplink it does nothing:
+still passes after 30 more pings (~6 s). When another relay works, the old one gets one more try: if
+it works too, the uplink was the problem and nothing changes. Without an uplink it does nothing:
 ```sh
 uci set lwo.main.failover='1'
 uci set lwo.main.failover_interval='120'
 uci commit lwo
 /etc/init.d/lwo-failover restart
 ```
+
+**Bad relays are remembered.** A relay that went dead, whose exit a site blocked, or that was too
+slow goes to `/etc/lwo/bad` and is tried last for `bad_hours` (24), also after a reboot;
+`lwo-switch list` shows it. On every new connection (boot, another uplink) the watcher checks the
+relay at once instead of waiting for the interval: data, blocked sites (with `auto_rotate`) and, if
+`min_speed` (kbit/s, off by default) is set, a 2 MB download. A relay slower than that is left only
+if another one is fast enough or at least 1.5x faster. With `compare_relays` (off by default) the
+watcher instead compares that many relays, about 20 s each, and stays on the fastest one that lasts
+and is not blocked (at most once an hour).
 
 In **LuCI → Services → Mullvad LWO → Configuration**, the relays are a multi-row **Relays**
 field with a dropdown + **Switch / Next / Failover** buttons, and an **Auto failover** checkbox

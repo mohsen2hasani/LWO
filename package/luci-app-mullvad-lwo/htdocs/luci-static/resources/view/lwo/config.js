@@ -244,6 +244,26 @@ return view.extend({
 		o.placeholder = '120';
 		o.depends('failover', '1');
 
+		o = s.option(form.Value, 'min_speed', _('Minimum speed (kbit/s)'),
+			_('On every new connection (boot, another uplink), test the download speed (2 to 4 MB) and ' +
+			  'leave a relay slower than this for a faster one. 0 turns the test off.'));
+		o.datatype = 'uinteger';
+		o.placeholder = '0';
+		o.depends('failover', '1');
+
+		o = s.option(form.Value, 'compare_relays', _('Compare relays on connect'),
+			_('On every new connection (at most once an hour), try this many relays with real downloads ' +
+			  'and stay on the fastest one that is stable and not blocked. Takes about 20 s per ' +
+			  'relay, with a few seconds without internet at each switch. 0 turns this off.'));
+		o.datatype = 'uinteger';
+		o.placeholder = '0';
+		o.depends('failover', '1');
+
+		o = s.option(form.Value, 'bad_hours', _('Remember bad relays (hours)'),
+			_('A relay that went dead, was blocked by a site or was too slow is tried last for this long.'));
+		o.datatype = 'uinteger';
+		o.placeholder = '24';
+
 		return m.render().then(L.bind(function(mapEl) {
 			var ips = peerIPs();
 			var sel = E('select', { 'class': 'cbi-input-select', 'id': 'lwo-relay-sel' },

@@ -15,3 +15,4 @@
 /etc/apk/keys/lwo-feed.pem
 /etc/apk/repositories.d/lwo.list
 /etc/lwo/relays.json.gz
+/etc/lwo/bad
