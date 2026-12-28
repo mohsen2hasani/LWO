@@ -24,7 +24,9 @@ config_get ACTIVE   main active        ""
 msg() { echo "$@" >&2; }
 
 RUNFILE=/var/run/lwo-update.pid
-# True while an `update` owns the tunnel (its own final `use`, our parent, is let through).
+BUSY="a relay update, failover or rotation is running"
+# True while another process owns the tunnel (an `update` that failover started and the `use` that
+# ends an update are let through: the owner is their parent).
 busy() {
 	local pid; pid="$(cat "$RUNFILE" 2>/dev/null)"
 	[ -n "$pid" ] && [ "$pid" != "$PPID" ] && [ "$pid" != "$$" ] && kill -0 "$pid" 2>/dev/null
@@ -213,7 +215,7 @@ uplink_ok() {
 
 use_ip() {
 	local rec
-	busy && { msg "a relay update is running; try again when it finishes"; return 1; }
+	busy && { msg "$BUSY; try again when it finishes"; return 1; }
 	rec="$(find_peer "$1")"
 	[ -n "$rec" ] || { msg "no relay with IP '$1' in lwo.main.peer"; return 1; }
 	apply $rec && verify
@@ -232,11 +234,18 @@ next_ip() {
 	use_ip "$pick"
 }
 
-# Own the tunnel until this process exits (see busy). A rotate that dies between relays goes
-# back to the one it started from.
+# Own the tunnel until this process exits; fails if another process owns it (see busy). flock, so
+# that two started together can't both get it.
+take_lock() {
+	( flock 9; ! busy && echo $$ > "$RUNFILE" ) 9> "$RUNFILE.lock"
+}
+unlock() { # only our own: an update that failover started leaves the lock free for others
+	[ "$(cat "$RUNFILE" 2>/dev/null)" != $$ ] || rm -f "$RUNFILE"
+}
+# A rotate that dies between relays goes back to the one it started from.
 lock() {
-	echo $$ > "$RUNFILE"
-	trap '[ -n "$BACK" ] && apply $BACK; access_cleanup; rm -f "$RUNFILE"' EXIT
+	take_lock || return 1
+	trap '[ -n "$BACK" ] && apply $BACK; access_cleanup; unlock' EXIT
 	trap 'exit 1' INT TERM HUP
 }
 
@@ -255,8 +264,8 @@ blocked_now() {
 	# (a time further ahead than the back-off means the clock was set back)
 	[ $((now - last)) -ge "$ACC_EVERY" ] || [ "$last" -gt $((now + ACC_BACKOFF)) ] || return 1
 	busy && return 1
+	lock || return 1
 	echo "$now" > "$ACC_TS"
-	lock
 	for n in 1 2; do
 		access_live && return 1
 		[ "$ACC_WHY" = block ] || return 1
@@ -293,9 +302,9 @@ auto_rotate() {
 }
 
 test_exit() {
-	busy && { msg "busy with a relay update or rotation; try again when it finishes"; return 1; }
+	busy && { msg "$BUSY; try again when it finishes"; return 1; }
 	data_ok || { msg "the tunnel is down"; return 1; }
-	lock
+	lock || return 1
 	date +%s > "$ACC_TS"
 	access_live
 }
@@ -366,8 +375,7 @@ fast_enough() {
 # Leave the live relay if it is slower than min_speed and another one is faster.
 leave_slow() {
 	[ "$MIN_SPEED" -gt 0 ] 2>/dev/null && command -v curl >/dev/null 2>&1 || return 0
-	busy && return 1
-	lock
+	lock || return 1
 	speed_server || return 0
 	OLD_SPEED="$(speed)"
 	msg "speed: ${OLD_SPEED:-?} kbit/s"
@@ -384,8 +392,7 @@ leave_slow() {
 # lasts and that no site blocks. Each switch interrupts the internet for a few seconds.
 pick_best() {
 	local cur ip s results="" dead=""
-	busy && return 1
-	lock
+	lock || return 1
 	speed_server || return 0
 	[ -z "$ACC_URLS" ] || ACCESS=1
 	cur="$(uci -q get lwo.main.server)"
@@ -471,14 +478,14 @@ connect() {
 # first, through the live tunnel, so the internet stays up until a clean one is found.
 rotate() {
 	local cur ip ips socks why moves=0
-	busy && { msg "a relay update is running; try again when it finishes"; return 1; }
+	busy && { msg "$BUSY; try again when it finishes"; return 1; }
 	lwo_on || { msg "enable LWO and connect to a relay first"; return 1; }
 	cur="$(uci -q get lwo.main.server)"
 	[ -z "$ACC_URLS" ] || ACCESS=1
 	if [ "$ACCESS" = 1 ] && ! command -v curl >/dev/null 2>&1; then
 		msg "access check needs curl (apk add curl); rotating without it"; ACCESS=0
 	fi
-	lock
+	lock || return 1
 	# the relays after the current one, then those before it, then the marked ones
 	ips="$(peer_ips good | awk -v c="$cur" '$1 == c { f = 1; next } f { print; next } { b = b $1 "\n" }
 		END { printf "%s", b }') $(peer_ips bad)"
@@ -525,10 +532,16 @@ rotate() {
 
 failover() {
 	local ip ips cur n dead=""
-	busy && { msg "relay update running; no action"; return 0; }
+	busy && { msg "$BUSY; no action"; return 0; }
 	# Data decides, not the handshake's age: that jumps when NTP sets the clock after a boot, and a
 	# working tunnel would be dropped.
-	if data_ok && web_ok; then
+	# One failed check may be a short outage: look again before moving. The lock comes first, so a
+	# second failover started meanwhile stays out.
+	if { data_ok && web_ok; } || {
+		lock || { msg "$BUSY; no action"; return 0; }
+		sleep 10
+		data_ok && web_ok
+	}; then
 		auto_rotate && return 0
 		msg "healthy ($(handshake_age)s ago); no action"
 		return 0
@@ -991,12 +1004,12 @@ update() { # [country | region | all] -> replace lwo.main.peer with the working 
 	local cc target used
 	cc="$(printf '%s' "${1:-$(uci -q get lwo.main.country)}" | tr 'A-Z' 'a-z')"
 	[ -n "$cc" ] || { msg "no country set (lwo.main.country)"; return 1; }
-	busy && { msg "an update is already running"; return 1; }
+	busy && { msg "$BUSY; try again when it finishes"; return 1; }
 	# Refuse unless LWO is really running: restoring an empty relay would wipe a plain-WG peer.
 	lwo_on || { msg "enable LWO and connect to a relay first"; return 1; }
-	echo $$ > "$RUNFILE"
+	take_lock || { msg "$BUSY; try again when it finishes"; return 1; }
 	PROBING=0
-	trap 'probe_stop; rank_cleanup; access_cleanup; [ "$PROBING" = 1 ] && restore_switch; rm -f "$RUNFILE"' EXIT
+	trap 'probe_stop; rank_cleanup; access_cleanup; [ "$PROBING" = 1 ] && restore_switch; unlock' EXIT
 	trap 'exit 1' INT TERM
 
 	msg "updating relays for '$cc'..."

@@ -119,7 +119,7 @@ checking the handshake:
 lwo-switch list | use <ip> | next | check | failover
 ```
 
-`failover` is a no-op while data passes through the tunnel. Otherwise it rotates
+`failover` is a no-op while data passes through the tunnel. If two checks 10 seconds apart fail, it rotates
 through `peer` until one handshakes and passes data (with `bad_hours`: the current relay first, the ones
 in `/etc/lwo/bad` last) — wire it to cron (`*/2 * * * * /usr/sbin/lwo-switch failover`) for automatic
 recovery. In LuCI the relays are a multi-row **Relays** field with Switch / Next / Failover
