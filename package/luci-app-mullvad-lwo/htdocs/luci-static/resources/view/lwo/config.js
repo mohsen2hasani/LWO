@@ -191,17 +191,11 @@ return view.extend({
 
 		o = s.option(form.Flag, 'access_check', _('Access check'),
 			_('After a relay connects, send real traffic through it: data must pass, and the sites ' +
-			  'below (if any) must not answer 403, 429, nothing, or a "blocked" / "not available ' +
+			  'on the <em>IP rotation</em> tab (if any) must not answer 403, 429, nothing, or a "blocked" / "not available ' +
 			  'in your country" page. A Cloudflare browser check is not counted as a block. Relays ' +
 			  'that fail are dropped. Needs <code>curl</code>. With <em>Pause internet</em> the ' +
 			  'internet stays down while a relay is checked: up to about 17 s for a relay that ' +
 			  'passes no data, plus up to 8 s per site.'));
-
-		o = s.option(form.DynamicList, 'access_url', _('Access check sites'),
-			_('Optional. Empty: only check that data passes. Sites such as Google search often ' +
-			  'answer VPN exits with 429 or "unusual traffic", which drops relays that work fine.'));
-		o.placeholder = 'https://claude.ai/login';
-		o.depends('access_check', '1');
 
 		o = s.option(form.ListValue, 'probe_mode', _('Relay test mode'),
 			_('How <em>Update relay list</em> tests relays. <strong>Pause internet</strong> uses this ' +
@@ -221,7 +215,8 @@ return view.extend({
 
 		o = s.option(form.Value, 'probe_address', _('Probe tunnel address'),
 			_('The <code>Address</code> of that second device in its Mullvad WireGuard config ' +
-			  '(e.g. <code>10.66.12.34</code>). Needed only for the access check. Mullvad may ' +
+			  '(e.g. <code>10.66.12.34</code>). Optional: without it the access check tests each ' +
+			  'relay through its SOCKS5 proxy, over the live tunnel. Mullvad may ' +
 			  'give that device a different exit IP than your main one on the same relay, so a ' +
 			  'site can block one and not the other: the check is only exact in ' +
 			  '<em>Pause internet</em> mode.'));
@@ -248,6 +243,35 @@ return view.extend({
 		o.datatype = 'uinteger';
 		o.placeholder = '120';
 		o.depends('failover', '1');
+
+		o = s.option(form.Value, 'failover_wait', _('Wait before failover (s)'),
+			_('When no data passes, wait this long and check again before trying other relays, so a ' +
+			  'short outage does not change the relay. A longer wait also delays a real failover.'));
+		o.datatype = 'uinteger';
+		o.placeholder = '10';
+		o.depends('failover', '1');
+
+		o = s.option(form.Value, 'min_speed', _('Minimum speed (kbit/s)'),
+			_('On every new connection (boot, another uplink), test the download speed (2 to 4 MB) and ' +
+			  'leave a relay slower than this for a faster one. 0 turns the test off.'));
+		o.datatype = 'uinteger';
+		o.placeholder = '0';
+		o.depends('failover', '1');
+
+		o = s.option(form.Value, 'compare_relays', _('Compare relays on connect'),
+			_('On every new connection (at most once an hour), try this many relays with real downloads ' +
+			  'and stay on the fastest one that is stable and not blocked. Takes about 20 s per ' +
+			  'relay, with a few seconds without internet at each switch. 0 turns this off.'));
+		o.datatype = 'uinteger';
+		o.placeholder = '0';
+		o.depends('failover', '1');
+
+		o = s.option(form.Value, 'bad_hours', _('Remember bad relays (hours)'),
+			_('A relay that went dead, was blocked by a site or was too slow is tried last for this long, ' +
+			  'also after a reboot. Failover then takes 20-40 s longer, to be sure that it was not ' +
+			  'the uplink. 0 keeps the order of the list.'));
+		o.datatype = 'uinteger';
+		o.placeholder = '0';
 
 		return m.render().then(L.bind(function(mapEl) {
 			var ips = peerIPs();

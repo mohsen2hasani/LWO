@@ -44,7 +44,9 @@ alone — only the transport changes.
 - Host tests: `cd lwo-proxy && cargo test` (plus `cargo fmt --all -- --check`, `cargo clippy
   --all-targets -- -D warnings`). A Rust toolchain is installed via rustup on this machine.
 - OpenWrt build: via the SDK / `openwrt/gh-action-sdk` (CI). Arch `arm_cortex-a7_neon-vfpv4`.
-  The SDK build compiles `rust/host` from source (~2h) and needs the free-disk-space step.
+  CI builds with the 25.12 release SDK (compiles `rust/host` from source, ~2h, needs the
+  free-disk-space step) and with the snapshot SDK (Rust is in the build system there;
+  non-blocking). The package Makefile supports both. `publish.yml` uses the release SDK only.
 - Release: bump `PKG_VERSION`/`PKG_RELEASE` in **both** package Makefiles + the crate version +
   `Cargo.lock`, then push a `vX.Y.Z` tag → `publish.yml` deploys the signed feed.
 - Install (users): the apk feed at `https://mohsen2hasani.github.io/LWO/` (see `docs/FEED.md`),

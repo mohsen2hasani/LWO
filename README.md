@@ -80,7 +80,7 @@ Either way, the procd services are auto-enabled on install — no `service … e
 **From the shell** (equivalent to the buttons):
 ```sh
 service lwo {start|stop|restart}
-lwo-switch {list | use <ip> | next | check | failover}
+lwo-switch {list | use <ip> | next | rotate | test | check | failover}
 ```
 
 The one thing that's still a one-time CLI step is pointing a WireGuard interface at the proxy
@@ -298,7 +298,7 @@ optional, defaults to `server_port`):
 uci set lwo.main.wg_interface='wg_mullvad'   # WG sections lwo-switch reconfigures
 uci set lwo.main.wg_peer='wgpeer_mullvad'
 uci set lwo.main.bypass_route='lwo_bypass'
-uci set lwo.main.handshake_max='180'         # tunnel is "down" if older than this
+uci set lwo.main.handshake_max='180'         # an older handshake counts as none
 uci add_list lwo.main.peer='193.32.249.73 hf+klJbIyUoGUaFHgac9W+yriwb9uvSnafDfnmEW9Hc='
 uci add_list lwo.main.peer='185.65.134.82 DVui+5aifNFRIVDjH3v2y+dQ+uwI+HFZOd21ajbEpBo='
 uci commit lwo
@@ -310,9 +310,10 @@ Then:
 ```sh
 lwo-switch list              # show relays, mark the active one, show handshake age
 lwo-switch use 185.65.134.82 # switch to a specific relay (and verify the handshake)
-lwo-switch next              # rotate to the next relay in the list
+lwo-switch next              # switch to the next relay in the list
+lwo-switch rotate            # same, but only to a relay whose exit IP passes the access check
 lwo-switch check             # exit 0 if the tunnel is healthy
-lwo-switch failover          # if the tunnel is stale, try relays until one connects
+lwo-switch failover          # if no data passes in two checks, try relays until one works
 ```
 
 A switch updates the proxy (`server`/`server_pubkey`/`server_port`), the kernel WireGuard
@@ -320,13 +321,30 @@ peer key, and the `/32` relay-bypass route in one step, then restarts and checks
 
 **Automatic failover (built-in).** Set `lwo.main.failover='1'` (or tick **Auto failover** in
 LuCI). The `lwo-failover` service then checks the tunnel every `failover_interval` seconds and,
-if the handshake is stale, walks the `peer` list in order until one connects — no cron needed:
+if no data passes (a ping to `10.64.0.1`, then `1.1.1.1`, through the tunnel) and still none passes
+`failover_wait` seconds later (default 10, so a short outage doesn't change the relay), walks the `peer`
+list in order until one handshakes and passes data — no cron needed. Some ISP paths pass a new
+flow's first packets and then cut it, so a relay is only accepted if data still passes after 30 more
+pings (~6 s). Without an uplink it does nothing:
 ```sh
 uci set lwo.main.failover='1'
 uci set lwo.main.failover_interval='120'
+uci set lwo.main.failover_wait='10'
 uci commit lwo
 /etc/init.d/lwo-failover restart
 ```
+
+**Remember bad relays** (`bad_hours`, off by default). A relay that went dead, whose exit a site
+blocked, or that was too slow goes to `/etc/lwo/bad` and is tried last for that many hours, also after
+a reboot; `lwo-switch list` shows it. To be sure that it was the relay and not the uplink, failover
+tries the old relay again before leaving it, which takes 20-40 s longer.
+
+**Check new connections.** On every new connection (boot, another uplink) the watcher checks the
+relay at once instead of waiting for the interval: data, blocked sites (with `auto_rotate`) and, if
+`min_speed` (kbit/s, off by default) is set, a 2 MB download. A relay slower than that is left only
+if another one is fast enough or at least 1.5x faster. With `compare_relays` (off by default) the
+watcher instead compares that many relays, about 20 s each, and stays on the fastest one that lasts
+and is not blocked (at most once an hour).
 
 In **LuCI → Services → Mullvad LWO → Configuration**, the relays are a multi-row **Relays**
 field with a dropdown + **Switch / Next / Failover** buttons, and an **Auto failover** checkbox
@@ -397,6 +415,28 @@ device's exit IP, and Mullvad can give your main device a different exit IP on t
 (seen on one relay: 403 for the main device, 200 for the second). Sites that judge by IP
 reputation can block one and not the other, so the result is only exact in **Pause internet**
 mode.
+
+Without `probe_address`, **Second device** mode tests each relay through its SOCKS5 proxy
+instead (`*-wg-socks5-*.relays.mullvad.net`, reachable from inside any Mullvad tunnel, exits
+from that relay). It uses the live tunnel, so nothing is interrupted, but the proxy's exit IP
+is not exactly the one your device gets there.
+
+**Rotate the exit IP** (`lwo-switch rotate`). Moves to the next relay in the list. With the
+access check on, each candidate's exit is tested first through its SOCKS5 proxy while the
+internet stays up, and the real exit IP is checked again after the switch; if that one is
+blocked it goes back and tries the next. `lwo-switch test` only tests the current exit.
+
+The **IP rotation** tab in LuCI does this automatically (`auto_rotate`, off by default): it tests
+the `access_url` sites from the live exit every `access_interval` seconds and rotates when one of
+them blocks it twice in a row. A timeout doesn't count as a block. `rotate_every` also rotates
+every N hours. After `rotate_max_moves` relays that turn out bad after the switch it stays on the
+old one and waits `rotate_backoff` hours. The tab also shows the last result per site and has
+*Test this IP now* and *Change IP now* buttons. It works with auto failover off, too.
+
+**IPv6 in the tunnel** (optional; Step 6 leaves IPv6 off). If the tunnel has an IPv6 address and
+`::/0` is routed into it, the live tunnel opens the sites over IPv6, or over IPv4 when that fails,
+like a browser (the IP rotation tab shows the IPv4 exit address). Tests of other relays (SOCKS5
+proxy, probe device) don't do this.
 
 **Fall back to any country** (`fallback_any`). If no relay of the chosen country or region
 works (or passes the access check), the update looks for the fastest working relay anywhere

@@ -27,6 +27,8 @@ concurrency:
 
 env:
   ARCH: arm_cortex-a7_neon-vfpv4
+  # Build with a release SDK: the snapshot one changes under us.
+  OPENWRT: 25.12.6
 
 jobs:
   build:
@@ -48,7 +50,7 @@ jobs:
       - name: Build signed packages + index
         uses: openwrt/gh-action-sdk@main
         env:
-          ARCH: ${{ env.ARCH }}
+          ARCH: ${{ env.ARCH }}-${{ env.OPENWRT }}
           FEEDNAME: lwo
           PACKAGES: lwo-proxy luci-app-mullvad-lwo
           INDEX: '1'
@@ -60,7 +62,9 @@ jobs:
           set -e
           dest="public/${ARCH}"
           mkdir -p "$dest"
-          cp -v bin/packages/${ARCH}/lwo/* "$dest"/ 2>/dev/null || true
+          cp -v bin/packages/${ARCH}/lwo/* "$dest"/
+          # Never publish an incomplete feed (the SDK action skips silently).
+          ls "$dest"/packages.adb "$dest"/lwo-proxy-* "$dest"/luci-app-mullvad-lwo-*
           if [ -f feed/public-key.pem ]; then
             cp -v feed/public-key.pem public/
           else

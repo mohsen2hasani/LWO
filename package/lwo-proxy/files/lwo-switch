@@ -24,7 +24,9 @@ config_get ACTIVE   main active        ""
 msg() { echo "$@" >&2; }
 
 RUNFILE=/var/run/lwo-update.pid
-# True while an `update` owns the tunnel (its own final `use`, our parent, is let through).
+BUSY="a relay update, failover or rotation is running"
+# True while another process owns the tunnel (an `update` that failover started and the `use` that
+# ends an update are let through: the owner is their parent).
 busy() {
 	local pid; pid="$(cat "$RUNFILE" 2>/dev/null)"
 	[ -n "$pid" ] && [ "$pid" != "$PPID" ] && [ "$pid" != "$$" ] && kill -0 "$pid" 2>/dev/null
@@ -32,8 +34,19 @@ busy() {
 
 # How to reach a relay off-tunnel, built like netifd builds the bypass route from its config:
 # gateway (if any) + the WAN interface's device (PPPoE has no gateway, only pppoe-wan).
+# Without a bypass route (e.g. several uplinks, where its fixed gateway would be wrong), use the
+# main table's best default route outside the tunnel: lwo.init sends the proxy's fwmark there.
+bypass_on() {
+	[ -n "$(uci -q get "network.$BYPASS.interface")" ] && [ "$(uci -q get "network.$BYPASS.disabled")" != 1 ]
+}
 wan_via() {
 	local gw iface dev
+	if ! bypass_on; then
+		ip -4 route show default | awk -v wg="$WG_IFACE" '{ v = d = ""
+			for (i = 2; i < NF; i++) { if ($i == "via") v = "via " $(i + 1) " "; if ($i == "dev") d = $(i + 1) }
+			if (d != "" && d != wg) { print v "dev " d; exit } }'
+		return
+	fi
 	gw="$(uci -q get "network.$BYPASS.gateway")"
 	iface="$(uci -q get "network.$BYPASS.interface")"
 	[ -n "$iface" ] && dev="$(ifstatus "$iface" 2>/dev/null | jsonfilter -q -e '@.l3_device')"
@@ -45,7 +58,34 @@ _collect() { PEERS="${PEERS}$1
 "; }
 config_list_foreach main peer _collect
 
-peer_ips() { printf '%s\n' "$PEERS" | while read -r ip key port; do [ -n "$ip" ] && echo "$ip"; done; }
+# With bad_hours set, relays that let us down are remembered on flash, one "IP TIME REASON" line each (dead, blocked or
+# slow), and tried last for bad_hours. Not removed: a relay can be bad for a day or on one ISP only.
+BAD=/etc/lwo/bad
+config_get FAIL_WAIT main failover_wait 10	# seconds before a failed check is repeated
+config_get BAD_HOURS main bad_hours 0	# 0 = off: always the order of the list
+
+unmark() { # ip
+	grep -qF "$1 " "$BAD" 2>/dev/null || return 0
+	awk -v i="$1" '$1 != i' "$BAD" > "$BAD.tmp" && mv "$BAD.tmp" "$BAD"
+}
+mark() { # ip reason
+	[ "$BAD_HOURS" -gt 0 ] 2>/dev/null || return 0
+	unmark "$1"
+	mkdir -p "${BAD%/*}" && echo "$1 $(date +%s) $2" >> "$BAD"
+	msg "  $1 marked as $2; tried last for ${BAD_HOURS} h"
+}
+
+# The relays in the order to try them: the good ones as listed, then the marked ones, oldest mark
+# first. (A mark from the future is fine: without a battery the clock is behind after a boot.)
+peer_ips() { # [good | bad]
+	printf '%s\n' "$PEERS" | awk -v f="$BAD" -v now="$(date +%s)" -v ttl="$((BAD_HOURS * 3600))" -v want="$1" '
+		BEGIN { while ((getline l < f) > 0) { split(l, a, " ")
+			if (ttl > 0 && now - a[2] < ttl) { bad[a[1]] = 1; order[++n] = a[1] } } }
+		$1 == "" { next }
+		$1 in bad { listed[$1] = 1; next }
+		want != "bad" { print $1 }
+		END { if (want != "good") for (i = 1; i <= n; i++) if (order[i] in listed) print order[i] }'
+}
 
 find_peer() { # -> "ip key port" for the given IP
 	printf '%s\n' "$PEERS" | while read -r ip key port; do
@@ -62,9 +102,11 @@ handshake_age() {
 
 apply() { # ip key port [stage]
 	local old_ip lport aips ka via p
+	[ -n "$1" ] && [ -n "$2" ] || return 1	# never write an empty relay
 	msg "switching to $1:$3"
 	old_ip="$(uci -q get lwo.main.server)"
-	via="$(wan_via)"
+	# only for a configured bypass route: netifd doesn't know about any other /32
+	bypass_on && via="$(wan_via)"
 	uci set lwo.main.server="$1"
 	uci set lwo.main.server_pubkey="$2"
 	uci set lwo.main.server_port="$3"
@@ -87,16 +129,19 @@ apply() { # ip key port [stage]
 		# and it must reach the new proxy, not the one being restarted (else a ~5s retry).
 		/etc/init.d/lwo restart
 		sleep 1
+		# Remove the same relay too: a kept peer keeps its session, so no new handshake would
+		# show up and verify would fail on a working relay.
 		for p in $(wg show "$WG_IFACE" peers); do
-			[ "$p" = "$2" ] || wg set "$WG_IFACE" peer "$p" remove
+			wg set "$WG_IFACE" peer "$p" remove
 		done
 		wg set "$WG_IFACE" peer "$2" endpoint "127.0.0.1:${lport:-51820}" \
 			allowed-ips "$aips" ${ka:+persistent-keepalive "$ka"}
 		[ -n "$via" ] && [ -n "$old_ip" ] && [ "$old_ip" != "$1" ] && ip route del "$old_ip/32" 2>/dev/null
 		# Let netifd pick up the committed bypass route, or it re-adds the OLD relay's /32 on the
 		# next WAN reconnect and the proxy loops into the tunnel. A peer-only change does not
-		# restart wg_mullvad (netifd only diffs interface sections).
-		[ "$4" = stage ] || ubus call network reload
+		# restart wg_mullvad (netifd only diffs interface sections). Same relay: route unchanged,
+		# skip the reload (it can briefly reload Wi-Fi, including a Wi-Fi uplink).
+		[ "$4" = stage ] || [ "$old_ip" = "$1" ] || ubus call network reload
 	else
 		ifup "$WG_IFACE"
 		/etc/init.d/lwo restart
@@ -115,9 +160,63 @@ verify() {
 	return 1
 }
 
+# Some relays (or ISP paths) handshake but pass no data, which a handshake check never
+# notices. Ping through the tunnel: Mullvad's in-tunnel DNS, then a public address.
+data_ok() {
+	local t
+	for t in 10.64.0.1 1.1.1.1; do
+		ping -I "$WG_IFACE" -c 3 -W 2 "$t" >/dev/null 2>&1 && return 0
+	done
+	msg "no data passes through the tunnel"
+	return 1
+}
+
+# Right after a switch data_ok alone is too early: some ISP paths pass the first 15-20 pings of a
+# new flow and then cut it. Send more than that (30 in ~6 s), then look again.
+data_lasts() {
+	local i
+	data_ok || return 1
+	for i in 1 2 3 4 5; do ping -I "$WG_IFACE" -c 6 -W 1 1.1.1.1 >/dev/null 2>&1 & done
+	wait
+	data_ok && web_ok
+}
+
+# Only while checking a new connection with min_speed or compare_relays on (WEB is set): some relays answer pings but carry no TCP. Any
+# HTTP answer will do; the first address needs no DNS.
+web_ok() {
+	local ifc="$WG_IFACE" src u c ACC_SOCKS=""
+	[ -n "$WEB" ] && command -v curl >/dev/null 2>&1 || return 0
+	src="$(main_addr)"
+	for u in https://1.1.1.1/ "$ACC_DATA"; do
+		access_cleanup
+		access_route || return 0
+		c="$(acc_curl "$ifc" -o /dev/null -w '%{http_code}' "$u")"
+		access_cleanup
+		case "$c" in [1-5][0-9][0-9]) return 0 ;; esac
+	done
+	msg "pings pass, but no web traffic"
+	return 1
+}
+
+# Does the tunnel carry IPv6 (address, allowed_ips and route)? Most setups turn IPv6 off.
+has_v6() {
+	ip -6 addr show dev "$WG_IFACE" scope global 2>/dev/null | grep -q inet6 &&
+		wg show "$WG_IFACE" allowed-ips 2>/dev/null | grep -q '[[:space:]]::/0' &&
+		ip -6 route get 2606:4700:4700::1111 2>/dev/null | grep -q "dev $WG_IFACE "
+}
+
+# Any way out other than the tunnel? The fwmark rule may use another table, so look in all.
+uplink_ok() {
+	bypass_on && ifstatus "$(uci -q get "network.$BYPASS.interface")" 2>/dev/null |
+		jsonfilter -q -e '@.up' | grep -q true && return 0
+	ip -4 route show table all | awk -v wg="$WG_IFACE" '$1 == "default" {
+		for (i = 2; i < NF; i++) if ($i == "dev" && $(i + 1) != wg) ok = 1 } END { exit !ok }' ||
+		[ -n "$(ip -4 route show "$(uci -q get lwo.main.server)/32")" ]
+}
+
 use_ip() {
 	local rec
-	busy && { msg "a relay update is running; try again when it finishes"; return 1; }
+	busy && { msg "$BUSY; try again when it finishes"; return 1; }
 	rec="$(find_peer "$1")"
 	[ -n "$rec" ] || { msg "no relay with IP '$1' in lwo.main.peer"; return 1; }
 	apply $rec && verify
@@ -136,14 +235,343 @@ next_ip() {
 	use_ip "$pick"
 }
 
+# Own the tunnel until this process exits; fails if another process owns it (see busy). flock, so
+# that two started together can't both get it.
+take_lock() {
+	( flock 9; ! busy && echo $$ > "$RUNFILE" ) 9> "$RUNFILE.lock"
+}
+unlock() { # only our own: an update that failover started leaves the lock free for others
+	[ "$(cat "$RUNFILE" 2>/dev/null)" != $$ ] || rm -f "$RUNFILE"
+}
+# A rotate that dies between relays goes back to the one it started from.
+lock() {
+	take_lock || return 1
+	trap '[ -n "$BACK" ] && apply $BACK; access_cleanup; unlock' EXIT
+	trap 'exit 1' INT TERM HUP
+}
+
+lwo_on() {
+	[ "$(uci -q get lwo.main.enabled)" = 1 ] && [ -n "$(uci -q get lwo.main.server)" ] &&
+		[ -n "$(uci -q get lwo.main.server_pubkey)" ] && wg show "$WG_IFACE" >/dev/null 2>&1
+}
+
+# Every access_interval seconds: is the live exit IP blocked by one of the access_url sites?
+# Only a real block counts, seen twice: a timeout is the link's fault, not the exit IP's.
+blocked_now() {
+	local now last n
+	[ -n "$ACC_URLS" ] && [ "$ACC_EVERY" -gt 0 ] 2>/dev/null || return 1
+	command -v curl >/dev/null 2>&1 || return 1
+	now="$(date +%s)"; last="$(cat "$ACC_TS" 2>/dev/null || echo 0)"
+	# (a time further ahead than the back-off means the clock was set back)
+	[ $((now - last)) -ge "$ACC_EVERY" ] || [ "$last" -gt $((now + ACC_BACKOFF)) ] || return 1
+	busy && return 1
+	lock || return 1
+	echo "$now" > "$ACC_TS"
+	for n in 1 2; do
+		access_live && return 1
+		[ "$ACC_WHY" = block ] || return 1
+	done
+}
+
+# In uptime, not time of day: that jumps when NTP sets the clock after a boot.
+rotated_now() { cut -d. -f1 /proc/uptime > "$ROT_TS"; }
+
+# Is a scheduled rotation (rotate_every hours) due? The first run only starts the clock.
+rotate_due() {
+	local now last
+	[ "$ROT_EVERY" -gt 0 ] 2>/dev/null || return 1
+	last="$(cat "$ROT_TS" 2>/dev/null)"
+	[ -n "$last" ] || { rotated_now; return 1; }
+	now="$(cut -d. -f1 /proc/uptime)"
+	[ $((now - last)) -ge $((ROT_EVERY * 3600)) ]
+}
+
+# One round of the automatic rotation, on a tunnel that works. Fails if there was nothing to do.
+auto_rotate() {
+	[ "$AUTO" = 1 ] && lwo_on || return 1
+	if blocked_now; then
+		msg "the exit IP is blocked; rotating to another relay..."
+		REASON=blocked
+	elif rotate_due; then
+		msg "scheduled rotation (every ${ROT_EVERY} h)..."
+		rotated_now
+	else
+		return 1
+	fi
+	rotate
+	return 0
+}
+
+test_exit() {
+	busy && { msg "$BUSY; try again when it finishes"; return 1; }
+	data_ok || { msg "the tunnel is down"; return 1; }
+	lock || return 1
+	date +%s > "$ACC_TS"
+	access_live
+}
+
+# Pick the first speed_url that answers and pin its address: right after a switch the router's DNS may
+# not answer, which would look like a slow relay. Waits up to a minute: after a boot, DNS comes late.
+speed_server() {
+	local ifc="$WG_IFACE" src n u host out ACC_SOCKS=""
+	[ -z "$SPEED_PIN" ] || return 0
+	src="$(main_addr)"
+	for n in 1 2 3 4 5 6; do
+		[ "$n" = 1 ] || sleep 10
+		for u in $SPEED_URLS; do
+			access_cleanup
+			access_route || return 1
+			out="$(acc_curl "$ifc" -o /dev/null -r 0-0 -w '%{http_code} %{remote_ip}' "$u")"
+			access_cleanup
+			case "$out" in 200\ *|206\ *) ;; *) continue ;; esac
+			host="${u#*://}"; host="${host%%/*}"; out="${out#* }"
+			case "$out" in *:*) out="[$out]" ;; esac
+			case "$u" in https:*) n=443 ;; *) n=80 ;; esac
+			SPEED_URL="$u" SPEED_PIN="$host:$n:$out"
+			return 0
+		done
+	done
+	msg "no speed test server answers; not testing the speed"
+	return 1
+}
+
+# Download speed of the live tunnel in kbit/s, the better of two tries. Empty if every server refuses
+# (then it says nothing about the relay). Call it as $(speed): it changes SPEED_*. Pings can't tell: a relay that carries no data can answer
+# them perfectly. "avg": the average of three tries, to compare relays; a stall then counts.
+speed() { # [avg]
+	local ifc="$WG_IFACE" src out n s best=0 sum=0 ACC_SOCKS=""
+	src="$(main_addr)"
+	access_cleanup
+	access_route || return
+	for n in 1 2 ${1:+3}; do
+		out="$(acc_curl "$ifc" --resolve "$SPEED_PIN" -o /dev/null -m 6 -r 0-1999999 -w '%{http_code} %{speed_download}' "$SPEED_URL")"
+		case "$out" in
+			20[06]*|000*) ;;
+			*)	# refused (e.g. 429 for this exit IP): use the next server
+				access_cleanup
+				SPEED_PIN="" SPEED_URLS="$(printf '%s\n' $SPEED_URLS | grep -vxF "$SPEED_URL")"
+				[ -n "$SPEED_URLS" ] && speed_server 2>/dev/null && speed "$@"
+				return ;;
+		esac
+		s="${out#* }"; s=$((${s%%.*} / 125))
+		sum=$((sum + s))
+		[ "$s" -gt "$best" ] && best="$s"
+		[ -z "$1" ] && [ "$best" -ge "$MIN_SPEED" ] && break
+	done
+	access_cleanup
+	[ -z "$1" ] || best=$((sum / 3))
+	echo "$best"
+}
+
+# While leaving a slow relay (OLD_SPEED is set): is this one fast enough, or at least 1.5x faster?
+# On a slow uplink no relay is, and we stay where we were.
+fast_enough() {
+	local new
+	[ -n "$OLD_SPEED" ] || return 0
+	new="$(speed)"
+	msg "    speed: ${new:-?} kbit/s (was $OLD_SPEED)"
+	[ -z "$new" ] || [ "$new" -ge "$MIN_SPEED" ] || [ $((new * 2)) -gt $((OLD_SPEED * 3)) ]
+}
+
+# Leave the live relay if it is slower than min_speed and another one is faster.
+leave_slow() {
+	[ "$MIN_SPEED" -gt 0 ] 2>/dev/null && command -v curl >/dev/null 2>&1 || return 0
+	lock || return 1
+	speed_server || return 0
+	OLD_SPEED="$(speed)"
+	msg "speed: ${OLD_SPEED:-?} kbit/s"
+	if [ -n "$OLD_SPEED" ] && [ "$OLD_SPEED" -lt "$MIN_SPEED" ]; then
+		msg "slower than $MIN_SPEED kbit/s; trying other relays..."
+		REASON=slow
+		rotate
+	fi
+	REASON="" OLD_SPEED=""
+	return 0
+}
+
+# Try the live relay and the next good ones, compare_relays in all, and stay on the fastest one that
+# lasts and that no site blocks. Each switch interrupts the internet for a few seconds.
+pick_best() {
+	local cur ip s results="" dead=""
+	lock || return 1
+	speed_server || return 0
+	[ -z "$ACC_URLS" ] || ACCESS=1
+	cur="$(uci -q get lwo.main.server)"
+	BACK="$cur $(uci -q get lwo.main.server_pubkey) $(uci -q get lwo.main.server_port)"
+	# (a relay set by hand)
+	[ -n "$(find_peer "$cur")" ] || PEERS="$BACK
+$PEERS"
+	msg "comparing $COMPARE relays..."
+	for ip in $({ echo "$cur"; peer_ips good | grep -vxF "$cur"; } | head -n "$COMPARE"); do
+		# staged: after a power cut the router comes back on the old relay
+		if { [ "$ip" = "$(uci -q get lwo.main.server)" ] || { apply $(find_peer "$ip") stage && verify; }; } && data_lasts; then
+			s="$(speed avg)"
+			msg "  $ip: ${s:-?} kbit/s"
+			results="$results${s:-0} $ip
+"
+		else
+			dead="$dead $ip"
+		fi
+	done
+
+	for ip in $(printf '%s' "$results" | sort -rn | cut -d' ' -f2); do
+		{ [ "$ip" = "$(uci -q get lwo.main.server)" ] || { apply $(find_peer "$ip") stage && verify; }; } && data_lasts || continue
+		# The uplink still works, so the others did fail by themselves.
+		for s in $dead; do mark "$s" dead; done; dead=""
+		# "nodata" is not the relay's fault here (data_lasts was fine): names don't resolve yet
+		if [ "$ACCESS" != 1 ] || access_live || [ "$ACC_WHY" != block ]; then
+			keep_staged
+			BACK=""
+			date +%s | tee "$ACC_TS" > "$PICK_TS"; rotated_now
+			msg "best relay: $ip"
+			return 0
+		fi
+		mark "$ip" blocked
+	done
+	apply $BACK; BACK=""; verify
+	if [ -n "$dead" ] || [ -z "$results" ]; then
+		msg "the uplink failed during the comparison"
+		return 1
+	fi
+	msg "none of them is clean; looking further..."
+	date +%s > "$PICK_TS"
+	rotate
+	return 0
+}
+
+# Commit the relay of the last `apply ... stage`.
+keep_staged() {
+	[ -n "$(uci -q changes lwo)$(uci -q changes network)" ] || return 0
+	uci commit lwo; uci commit network
+	ubus call network reload
+}
+
+# On every new connection (boot, another uplink) don't trust the saved relay: check data, speed and
+# blocked sites at once, and move on if one is bad. Fails until that could be done.
+connect() {
+	local n auto="$AUTO" WEB=""
+	busy && return 1
+	# no web requests unless one of the options that need them is on
+	{ [ "$MIN_SPEED" -gt 0 ] || [ "$COMPARE" -gt 1 ]; } 2>/dev/null && WEB=1
+	# the tunnel may still be coming up
+	for n in 1 2 3; do data_ok 2>/dev/null && break; done
+	data_lasts 2>/dev/null
+	AUTO=0	# the sites come last: on a dying relay each one takes its full timeout
+	failover || return 1
+	# failover also succeeds without an uplink
+	data_ok || return 1
+	rm -f "$ACC_TS"
+	# Once an hour at most: a cable that was unplugged for a moment is not worth the pause.
+	if [ "$COMPARE" -gt 1 ] 2>/dev/null && command -v curl >/dev/null 2>&1 &&
+		[ $(($(date +%s) - $(cat "$PICK_TS" 2>/dev/null || echo 0))) -ge 3600 ]; then
+		pick_best || return 1
+	else
+		leave_slow || return 1
+	fi
+	: > "$CONNECTED"
+	AUTO="$auto"
+	auto_rotate
+	[ "$ACC_WHY" != nodata ] || rm -f "$CONNECTED"
+	return 0
+}
+
+# Move to the next relay in the list with a clean exit IP. Each candidate's exit is checked
+# first, through the live tunnel, so the internet stays up until a clean one is found.
+rotate() {
+	local cur ip ips socks why moves=0
+	busy && { msg "$BUSY; try again when it finishes"; return 1; }
+	lwo_on || { msg "enable LWO and connect to a relay first"; return 1; }
+	cur="$(uci -q get lwo.main.server)"
+	[ -z "$ACC_URLS" ] || ACCESS=1
+	if [ "$ACCESS" = 1 ] && ! command -v curl >/dev/null 2>&1; then
+		msg "access check needs curl (apk add curl); rotating without it"; ACCESS=0
+	fi
+	lock || return 1
+	# the relays after the current one, then those before it, then the marked ones
+	ips="$(peer_ips good | awk -v c="$cur" '$1 == c { f = 1; next } f { print; next } { b = b $1 "\n" }
+		END { printf "%s", b }') $(peer_ips bad)"
+	for ip in $ips; do
+		[ "$ip" != "$cur" ] || continue
+		# The test needs a working tunnel; without one, just try the relay.
+		if [ "$ACCESS" = 1 ] && [ -z "$OLD_SPEED" ] && data_ok; then
+			msg "testing the exit of $ip..."
+			socks="$(exit_socks "$ip")" && access_ok "$WG_IFACE" "" "$socks" ||
+				{ msg "  skip  $ip"; continue; }
+		fi
+		BACK="$cur $(uci -q get lwo.main.server_pubkey) $(uci -q get lwo.main.server_port)"
+		# The proxy exits from another address of the same relay than the tunnel does, so check
+		# the real one after the switch. One site timing out is no reason to leave a relay.
+		why=dead
+		if apply $(find_peer "$ip") && verify && data_lasts; then
+			why=slow	# before the sites: it takes seconds, not a minute
+			if fast_enough; then
+				why=blocked
+				if [ "$ACCESS" != 1 ] || access_live || [ -z "$ACC_WHY" ]; then
+					BACK=""
+					date +%s > "$ACC_TS"; rotated_now
+					[ -z "$REASON" ] || mark "$cur" "$REASON"
+					unmark "$ip"
+					msg "rotated to $ip"
+					return 0
+				fi
+			fi
+		fi
+		[ "$why" = blocked ] && [ "$ACC_WHY" = nodata ] && why=dead
+		msg "  fail  $ip; going back to $cur"
+		apply $BACK; BACK=""
+		# If the old one has stopped too, or all are slow, it is the uplink: don't blame the relay.
+		verify && data_ok || break
+		[ "$why" = slow ] || mark "$ip" "$why"
+		# Every move interrupts the internet, so don't walk the whole list.
+		moves=$((moves + 1)); [ "$moves" -lt "$ROT_MOVES" ] || break
+	done
+	[ -n "$OLD_SPEED" ] || echo $(($(date +%s) + ACC_BACKOFF)) > "$ACC_TS"
+	msg "no other relay is usable; staying on $cur"
+	ACC_WHY=""	# it was about another relay
+	return 1
+}
+
 failover() {
-	local age
-	busy && { msg "relay update running; no action"; return 0; }
-	age="$(handshake_age)"
-	[ "$age" -lt "$HS_MAX" ] && { msg "healthy (${age}s ago); no action"; return 0; }
-	msg "tunnel stale (${age}s ago); trying relays in order..."
-	for ip in $(peer_ips); do
-		apply $(find_peer "$ip") && verify && { msg "failed over to $ip"; return 0; }
+	local ip ips cur n dead=""
+	busy && { msg "$BUSY; no action"; return 0; }
+	# Data decides, not the handshake's age: that jumps when NTP sets the clock after a boot, and a
+	# working tunnel would be dropped.
+	# One failed check may be a short outage: look again before moving. The lock comes first, so a
+	# second failover started meanwhile stays out.
+	if { data_ok && web_ok; } || {
+		lock || { msg "$BUSY; no action"; return 0; }
+		sleep "$FAIL_WAIT"
+		data_ok && web_ok
+	}; then
+		auto_rotate && return 0
+		msg "healthy ($(handshake_age)s ago); no action"
+		return 0
+	fi
+	# Without an uplink every relay looks dead: don't walk the list (and write to flash) for that.
+	uplink_ok || { msg "no uplink; no action"; return 0; }
+	msg "tunnel down (handshake $(handshake_age)s ago); trying relays in order..."
+	cur="$(uci -q get lwo.main.server)"
+	[ -n "$(find_peer "$cur")" ] || PEERS="$cur $(uci -q get lwo.main.server_pubkey) $(uci -q get lwo.main.server_port)
+$PEERS"
+	ips="$(peer_ips)"
+	# To remember bad relays, be sure that it is the relay: try the current one again first.
+	[ "$BAD_HOURS" -gt 0 ] 2>/dev/null && ips="$cur $(printf '%s\n' "$ips" | grep -vxF "$cur")"
+	for ip in $ips; do
+		if apply $(find_peer "$ip") && verify && data_lasts; then
+			if [ "$ip" != "$cur" ] && [ "$BAD_HOURS" -gt 0 ] 2>/dev/null; then
+				# Did the relay fail, or the uplink for a moment? Ask the old one again.
+				if apply $(find_peer "$cur") && verify && data_lasts; then
+					msg "it was the uplink; back on $cur"
+					return 0
+				fi
+				for n in $dead; do mark "$n" dead; done
+				apply $(find_peer "$ip") && verify
+			fi
+			unmark "$ip"
+			msg "failed over to $ip"
+			return 0
+		fi
+		dead="$dead $ip"
 	done
 	msg "all relays failed"
 	# Optional: search the configured country/region again and, if nothing works there, the
@@ -155,7 +583,7 @@ failover() {
 		if [ $((now - last)) -ge "$FALLBACK_GAP" ]; then
 			echo "$now" > "$FALLBACK_TS"
 			msg "searching for a working relay (fallback)..."
-			"$0" update && return 0
+			"$0" update && exit 0	# the list is new; start over next time
 		fi
 	fi
 	return 1
@@ -187,6 +615,28 @@ _acc() { ACC_URLS="${ACC_URLS}$1
 "; }
 # No sites by default: the check then only proves that data passes. See lwo.config for examples.
 config_list_foreach main access_url _acc
+
+# Automatic rotation of the exit IP (run by the lwo-failover watcher).
+config_get_bool AUTO main auto_rotate 0
+config_get ACC_EVERY main access_interval 1800	# test the live exit every N seconds, 0 = never
+config_get ROT_EVERY main rotate_every 0	# also rotate every N hours, 0 = never
+config_get ROT_MOVES main rotate_max_moves 2	# give up after N relays that failed after the switch
+config_get ACC_BACKOFF main rotate_backoff 6	# ...and wait N hours before the next try
+ACC_BACKOFF=$((ACC_BACKOFF * 3600))
+ACC_TS=/tmp/lwo-access.ts
+ROT_TS=/tmp/lwo-rotate.ts
+ACC_LAST=/tmp/lwo-access.last
+WEB=""
+CONNECTED=/tmp/lwo-connected	# removed by the hotplug script when an uplink comes up
+PICK_TS=/tmp/lwo-pick.ts
+REASON="" OLD_SPEED="" SPEED_PIN=""
+config_get COMPARE main compare_relays 0	# relays to compare on a new connection, 0 = none
+config_get MIN_SPEED main min_speed 0	# kbit/s, 0 = don't test
+SPEED_URLS="" SPEED_URL=""
+_speed_url() { SPEED_URLS="$SPEED_URLS $1"; }
+config_list_foreach main speed_url _speed_url
+[ -n "$SPEED_URLS" ] || SPEED_URLS="https://speed.cloudflare.com/__down?bytes=2000000
+	https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
 ACC_TABLE=51822
 # Below the main table (32766), so the rule wins even without curl's device binding.
 ACC_PRIO=31822
@@ -286,7 +736,7 @@ probe_start() {
 	printf '%s\n' "$pk" | wg set "$PROBE_IF" private-key /dev/stdin || return 1
 	# The probe device's tunnel address (from its Mullvad config) lets the access check
 	# send real traffic through the probe tunnel.
-	[ "$ACCESS" = 1 ] && ip addr add "${PROBE_ADDR%/*}/32" dev "$PROBE_IF"
+	[ "$ACCESS" = 1 ] && [ -n "$PROBE_ADDR" ] && ip addr add "${PROBE_ADDR%/*}/32" dev "$PROBE_IF"
 	ip link set "$PROBE_IF" up
 }
 
@@ -300,31 +750,68 @@ access_cleanup() {
 }
 
 acc_curl() { # iface curl-args... (traffic is bound to the tunnel interface)
-	local ifc="$1"; shift
-	# -4: the tunnel has no IPv6 address, don't spend the timeout trying it
+	local ifc="$1" v=-4; shift
+	# -4: don't spend the timeout on IPv6 the tunnel doesn't carry. If it does, try it first and
+	# IPv4 when it fails, like browsers do: a site can block one exit address and not the other.
+	[ "$ifc" = "$WG_IFACE" ] && [ -z "$ACC_SOCKS" ] && has_v6 && v="--happy-eyeballs-timeout-ms 3000"
 	# -m 8: in switch mode the internet is down while a relay is checked
-	curl -4 -s -m 8 --interface "$ifc" -A "$ACC_UA" -H 'Accept-Language: en-US' "$@"
+	curl $v -s -m 8 ${ACC_GZIP:--s} --interface "$ifc" ${ACC_SOCKS:+-x "socks5h://$ACC_SOCKS:1080"} -A "$ACC_UA" -H 'Accept-Language: en-US' "$@"
 }
 
-# Route traffic from the tunnel's own address out of that tunnel (a private table, so the
-# rest of the router is untouched), then: data must pass (2 tries), and no site in
-# access_url may answer 403 (a Cloudflare browser challenge is not a block), 429, nothing,
-# or a page matching access_block_regex. Stops at the first failure.
-access_ok() { # iface src_ip
-	local ifc="$1" src="$2" i c h u r res="" bad=0
-	access_cleanup
+access_route() { # uses access_ok's $ifc and $src
+	local src6
 	ip route replace default dev "$ifc" table "$ACC_TABLE" &&
 		ip rule add from "$src" lookup "$ACC_TABLE" priority "$ACC_PRIO" || return 1
 	# PassWall (and similar) redirect the router's own TCP into their proxy unless
 	# mark & 0xff == 0xff; without this every access check answers 000 behind PassWall.
+	src6="$([ "$ifc" = "$WG_IFACE" ] && has_v6 && ip -6 addr show dev "$ifc" scope global |
+		awk '$1 == "inet6" { sub("/.*", "", $2); print $2; exit }')"
 	nft -f - 2>/dev/null <<-NFT
 	table inet lwo_acc {
 		chain out {
 			type route hook output priority mangle; policy accept;
 			ip saddr $src meta mark set mark or 0xff
+			${src6:+ip6 saddr $src6 meta mark set mark or 0xff}
 		}
 	}
 	NFT
+	return 0
+}
+
+main_addr() {
+	uci -q get "network.$WG_IFACE.addresses" | awk '{ sub("/.*", "", $1); print $1 }'
+}
+
+# Every Mullvad relay runs a SOCKS5 proxy that is reachable from inside any Mullvad tunnel and
+# exits from that relay: the live tunnel can test another relay's exit without moving to it.
+exit_socks() { # relay ip -> address of its SOCKS5 proxy
+	local name
+	[ -s "$CACHE" ] || restore_relays || fetch_relays || return 1
+	name="$(F="$CACHE" I="$1" ucode -e '
+		for (let r in json(require("fs").readfile(getenv("F"))).wireguard.relays)
+			if (r.ipv4_addr_in == getenv("I")) print(replace(r.hostname, "-wg-", "-wg-socks5-"));
+	')"
+	[ -n "$name" ] || { msg "    $1 is not in the relay list"; return 1; }
+	# DNS over HTTPS: dnsmasq's rebind protection drops the private addresses of these names
+	ACC_SOCKS=10.64.0.1 acc_curl "$WG_IFACE" -H 'accept: application/dns-json' \
+		"https://1.1.1.1/dns-query?type=A&name=$name.relays.mullvad.net" |
+		jsonfilter -q -e '@.Answer[*].data' | grep -m1 '^10\.'
+}
+
+# Route traffic from the tunnel's own address out of that tunnel (a private table, so the
+# rest of the router is untouched), then: data must pass (2 tries), and no site in
+# access_url may answer 403 (a Cloudflare browser challenge is not a block), 429, nothing,
+# or a page matching access_block_regex. Stops at the first failure; ACC_WHY then says whether
+# it was a "block", "nodata" for the whole tunnel, or (empty) a site that did not answer.
+# With a SOCKS address the traffic exits from that relay instead (a private address, so it
+# needs no routing help).
+access_ok() { # iface src_ip [socks_ip]
+	local ifc="$1" src="$2" i c h u r res="" bad=0 ACC_SOCKS="$3"
+	ACC_WHY="" ACC_RES="" ACC_IP=""
+	access_cleanup
+	# saves most of the traffic; not every curl build has it
+	[ -n "$ACC_GZIP" ] || { curl -V | grep -q libz && ACC_GZIP=--compressed || ACC_GZIP=-s; }
+	[ -n "$ACC_SOCKS" ] || access_route || return 1
 	# Any HTTP answer proves data passes (sites rate-limit scripts, e.g. Yahoo answers 429).
 	c=""
 	for i in 1 2; do
@@ -334,33 +821,53 @@ access_ok() { # iface src_ip
 	done
 	if [ -z "$c" ]; then
 		msg "    no data passes through the tunnel"
+		ACC_WHY=nodata
 		access_cleanup; return 1
 	fi
 	while read -r u; do
 		[ -n "$u" ] || continue
-		h="$(acc_curl "$ifc" -L -D /tmp/lwo-acc.h -o /tmp/lwo-acc.b -w '%{http_code}|%{url_effective}' "$u")"
-		c="${h%%|*}"; r="$c"
+		rm -f /tmp/lwo-acc.h /tmp/lwo-acc.b
+		for i in 1 2; do # a second try: one lost packet too many is not a block
+			h="$(acc_curl "$ifc" -L -D /tmp/lwo-acc.h -o /tmp/lwo-acc.b -w '%{http_code}|%{url_effective}' "$u")"
+			c="${h%%|*}"; r="$c"
+			[ "${c:-000}" = 000 ] || break
+		done
 		case "$c" in
-			403) grep -qi '^cf-mitigated: *challenge' /tmp/lwo-acc.h && r="403-challenge" || bad=1 ;;
-			429|000|"") bad=1 ;;
+			403) grep -qi '^cf-mitigated: *challenge' /tmp/lwo-acc.h && r="403-challenge" || { bad=1; ACC_WHY=block; } ;;
+			429) bad=1; ACC_WHY=block ;;
+			000|"") bad=1
+				# Dead tunnel: stop here instead of waiting for every site to time out.
+				[ "$ACC_LIVE" = 1 ] && ! data_ok && { ACC_WHY=nodata; break; } ;;
 		esac
 		{ grep -qiE "$ACC_BLOCK" /tmp/lwo-acc.b 2>/dev/null || echo "${h#*|}" | grep -qiE "$ACC_BLOCK"; } &&
-			{ r="$r-blocked"; bad=1; }
+			{ r="$r-blocked"; bad=1; ACC_WHY=block; }
 		res="$res $(echo "$u" | sed 's|^[a-z]*://||; s|[/?].*||')=$r"
-		[ "$bad" = 0 ] || break
+		# On the live exit (ACC_LIVE) a site that times out must not hide a block further down.
+		[ "$bad" = 0 ] || [ "$ACC_LIVE$ACC_WHY" = 1 ] || break
 	done <<-EOF
 	$ACC_URLS
 	EOF
+	[ "$ACC_LIVE" = 1 ] && ACC_IP="$(acc_curl "$ifc" https://1.1.1.1/cdn-cgi/trace | sed -n 's/^ip=//p')"
 	access_cleanup
+	ACC_RES="$res"
 	[ -n "$res" ] && msg "    access:$res"
 	return $bad
+}
+
+access_live() {
+	local ACC_LIVE=1 rc=0
+	access_ok "$WG_IFACE" "$(main_addr)" || rc=1
+	# for the LuCI page: time, relay, exit IP, verdict, then "site=answer" per site
+	echo "$(date +%s) $(uci -q get lwo.main.server) ${ACC_IP:--}" \
+		"$([ $rc = 0 ] && echo ok || echo "${ACC_WHY:-timeout}")$ACC_RES" > "$ACC_LAST"
+	return $rc
 }
 
 # Handshake with one relay over WAN through a throwaway LWO proxy + wg interface. The main
 # tunnel is untouched; the temporary /32 route makes the probe take the real ISP path
 # instead of going through the tunnel.
 probe() { # ip key
-	local lport mark i=0 hs rc=1
+	local lport mark i=0 hs rc=1 socks
 	lport=$(( $(uci -q get lwo.main.listen_port || echo 51820) + 1 ))
 	mark="$(uci -q get lwo.main.fwmark)"
 	[ -n "$WAN_VIA" ] && ip route replace "$1/32" $WAN_VIA || return 1
@@ -376,7 +883,13 @@ probe() { # ip key
 		[ "${hs:-0}" -gt 0 ] && { rc=0; break; }
 		i=$((i + 1)); sleep 1
 	done
-	[ $rc -eq 0 ] && [ "$ACCESS" = 1 ] && { access_ok "$PROBE_IF" "${PROBE_ADDR%/*}" || rc=1; }
+	if [ $rc -eq 0 ] && [ "$ACCESS" = 1 ]; then
+		if [ -n "$PROBE_ADDR" ]; then
+			access_ok "$PROBE_IF" "${PROBE_ADDR%/*}" || rc=1
+		else
+			socks="$(exit_socks "$1")" && access_ok "$WG_IFACE" "" "$socks" || rc=1
+		fi
+	fi
 	wg set "$PROBE_IF" peer "$2" remove
 	kill "$PROBE_PID" 2>/dev/null; wait "$PROBE_PID" 2>/dev/null
 	ip route del "$1/32" 2>/dev/null
@@ -492,14 +1005,12 @@ update() { # [country | region | all] -> replace lwo.main.peer with the working 
 	local cc target used
 	cc="$(printf '%s' "${1:-$(uci -q get lwo.main.country)}" | tr 'A-Z' 'a-z')"
 	[ -n "$cc" ] || { msg "no country set (lwo.main.country)"; return 1; }
-	busy && { msg "an update is already running"; return 1; }
+	busy && { msg "$BUSY; try again when it finishes"; return 1; }
 	# Refuse unless LWO is really running: restoring an empty relay would wipe a plain-WG peer.
-	[ "$(uci -q get lwo.main.enabled)" = 1 ] && [ -n "$(uci -q get lwo.main.server)" ] &&
-		[ -n "$(uci -q get lwo.main.server_pubkey)" ] && wg show "$WG_IFACE" >/dev/null 2>&1 ||
-		{ msg "enable LWO and connect to a relay first"; return 1; }
-	echo $$ > "$RUNFILE"
+	lwo_on || { msg "enable LWO and connect to a relay first"; return 1; }
+	take_lock || { msg "$BUSY; try again when it finishes"; return 1; }
 	PROBING=0
-	trap 'probe_stop; rank_cleanup; access_cleanup; [ "$PROBING" = 1 ] && restore_switch; rm -f "$RUNFILE"' EXIT
+	trap 'probe_stop; rank_cleanup; access_cleanup; [ "$PROBING" = 1 ] && restore_switch; unlock' EXIT
 	trap 'exit 1' INT TERM
 
 	msg "updating relays for '$cc'..."
@@ -507,11 +1018,11 @@ update() { # [country | region | all] -> replace lwo.main.peer with the working 
 	SRV="$(uci -q get lwo.main.server)"
 	WAN_VIA="$(wan_via)"
 	# Without it relays can't be probed or ranked over WAN (setups from before 1.2.1 may lack it).
-	[ -n "$WAN_VIA" ] || msg "no bypass route (network.$BYPASS with interface + gateway); relays can't be probed over WAN"
+	[ -n "$WAN_VIA" ] || msg "no WAN route found (network.$BYPASS or a default route); relays can't be probed over WAN"
 	SRV_KEY="$(uci -q get lwo.main.server_pubkey)"
 	SRV_PORT="$(uci -q get lwo.main.server_port)"
 	SRV_OK=1; [ "$(handshake_age)" -lt "$HS_MAX" ] && SRV_OK=0
-	MAIN_ADDR="$(uci -q get "network.$WG_IFACE.addresses" | awk '{ sub("/.*", "", $1); print $1 }')"
+	MAIN_ADDR="$(main_addr)"
 	MODE="$(uci -q get lwo.main.probe_mode)"
 	[ "$MODE" = device ] || MODE=switch
 	if [ "$ACCESS" = 1 ]; then
@@ -519,8 +1030,9 @@ update() { # [country | region | all] -> replace lwo.main.peer with the working 
 			msg "access check needs curl (apk add curl); testing reachability only"; ACCESS=0
 		elif [ -z "$MAIN_ADDR" ]; then
 			msg "access check: no address on $WG_IFACE; testing reachability only"; ACCESS=0
-		elif [ "$MODE" = device ] && [ -z "$PROBE_ADDR" ]; then
-			msg "access check needs probe_address (the probe device's tunnel IP); testing reachability only"
+		elif [ "$MODE" = device ] && [ -z "$PROBE_ADDR" ] && ! { [ "$SRV_OK" = 0 ] && data_ok; }; then
+			# Without probe_address the exits are tested through the live tunnel, so it must work.
+			msg "access check: no probe_address and the tunnel is down; testing reachability only"
 			ACCESS=0
 		fi
 	fi
@@ -568,11 +1080,12 @@ update() { # [country | region | all] -> replace lwo.main.peer with the working 
 }
 
 list_peers() {
-	local age mark; age="$(handshake_age)"
+	local age mark bad; age="$(handshake_age)"; bad=" $(peer_ips bad | tr '\n' ' ')"
 	msg "active=$ACTIVE  handshake=${age}s ago  (down if > ${HS_MAX}s)"
 	printf '%s\n' "$PEERS" | while read -r ip key port; do
 		[ -n "$ip" ] || continue
 		mark=" "; [ "$ip" = "$ACTIVE" ] && mark="*"
+		case "$bad" in *" $ip "*) key="$key  $(awk -v i="$ip" '$1 == i { print $3 }' "$BAD")" ;; esac
 		printf "%s %-16s port=%-6s %s\n" "$mark" "$ip" "${port:-$DEF_PORT}" "$key"
 	done
 }
@@ -581,21 +1094,35 @@ case "${1:-list}" in
 	list)     list_peers ;;
 	use)      use_ip "$2" ;;
 	next)     next_ip ;;
+	rotate)   rotate ;;
+	autorotate) busy || { data_ok && auto_rotate; } ;;
+	test)     test_exit ;;
 	check)    age="$(handshake_age)"; msg "handshake ${age}s ago"; [ "$age" -lt "$HS_MAX" ] ;;
 	failover) failover ;;
+	connect)  connect ;;
 	update)   update "$2" ;;
 	countries)
 		# Called on every LuCI page load: only download when the tunnel works, else use the cache.
 		[ -s "$CACHE" ] || [ "$(handshake_age)" -lt "$HS_MAX" ] && relays countries ;;
 	watch)
-		# Background scheduler used by /etc/init.d/lwo-failover: sleep first (so a
-		# restart never busy-loops), then run one failover check, forever.
+		# Background scheduler used by /etc/init.d/lwo-failover: one check every
+		# failover_interval seconds, and a full one as soon as there is a new uplink.
 		interval="$(uci -q get lwo.main.failover_interval 2>/dev/null)"
 		[ -n "$interval" ] || interval=120
+		waited=0 tried=0
 		while :; do
-			sleep "$interval"
-			"$0" failover
+			sleep 5
+			waited=$((waited + 5))
+			[ "$(uci -q get lwo.main.failover)" = 1 ] && check=failover || check=autorotate
+			[ -e "$CONNECTED" ] && tried=0
+			if [ "$check" = failover ] && [ ! -e "$CONNECTED" ] && lwo_on && uplink_ok; then
+				[ "$tried" = 0 ] && waited="$interval"
+				check=connect tried=1
+			fi
+			[ "$waited" -ge "$interval" ] || continue
+			"$0" "$check"
+			waited=0
 		done
 		;;
-	*) msg "usage: lwo-switch {list | use <ip> | next | check | failover | update [cc|region|all] | countries | watch}"; exit 2 ;;
+	*) msg "usage: lwo-switch {list | use <ip> | next | rotate | test | check | failover | connect | update [cc|region|all] | countries | watch}"; exit 2 ;;
 esac

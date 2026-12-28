@@ -13,6 +13,10 @@ config_get iface main interface ""
 
 [ "$enabled" = "1" ] || exit 0
 
+# A new uplink (it has a default route): let the watcher check the relay on it.
+[ "$INTERFACE" != "$iface" ] && ifstatus "$INTERFACE" |
+	jsonfilter -q -e '@.route[@.target="0.0.0.0" && @.mask=0].target' | grep -q . && rm -f /tmp/lwo-connected
+
 case "$INTERFACE" in
 	"$iface" | wan | wan6)
 		logger -t lwo "interface $INTERFACE up; restarting proxy"
