@@ -244,6 +244,13 @@ return view.extend({
 		o.placeholder = '120';
 		o.depends('failover', '1');
 
+		o = s.option(form.Value, 'failover_wait', _('Wait before failover (s)'),
+			_('When no data passes, wait this long and check again before trying other relays, so a ' +
+			  'short outage does not change the relay. A longer wait also delays a real failover.'));
+		o.datatype = 'uinteger';
+		o.placeholder = '10';
+		o.depends('failover', '1');
+
 		o = s.option(form.Value, 'min_speed', _('Minimum speed (kbit/s)'),
 			_('On every new connection (boot, another uplink), test the download speed (2 to 4 MB) and ' +
 			  'leave a relay slower than this for a faster one. 0 turns the test off.'));

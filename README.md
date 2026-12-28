@@ -313,7 +313,7 @@ lwo-switch use 185.65.134.82 # switch to a specific relay (and verify the handsh
 lwo-switch next              # switch to the next relay in the list
 lwo-switch rotate            # same, but only to a relay whose exit IP passes the access check
 lwo-switch check             # exit 0 if the tunnel is healthy
-lwo-switch failover          # if no data passes, twice in a row, try relays until one works
+lwo-switch failover          # if no data passes in two checks, try relays until one works
 ```
 
 A switch updates the proxy (`server`/`server_pubkey`/`server_port`), the kernel WireGuard
@@ -322,13 +322,14 @@ peer key, and the `/32` relay-bypass route in one step, then restarts and checks
 **Automatic failover (built-in).** Set `lwo.main.failover='1'` (or tick **Auto failover** in
 LuCI). The `lwo-failover` service then checks the tunnel every `failover_interval` seconds and,
 if no data passes (a ping to `10.64.0.1`, then `1.1.1.1`, through the tunnel) and still none passes
-10 seconds later, walks the `peer`
+`failover_wait` seconds later (default 10, so a short outage doesn't change the relay), walks the `peer`
 list in order until one handshakes and passes data — no cron needed. Some ISP paths pass a new
 flow's first packets and then cut it, so a relay is only accepted if data still passes after 30 more
 pings (~6 s). Without an uplink it does nothing:
 ```sh
 uci set lwo.main.failover='1'
 uci set lwo.main.failover_interval='120'
+uci set lwo.main.failover_wait='10'
 uci commit lwo
 /etc/init.d/lwo-failover restart
 ```

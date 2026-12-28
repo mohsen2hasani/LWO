@@ -61,6 +61,7 @@ config_list_foreach main peer _collect
 # With bad_hours set, relays that let us down are remembered on flash, one "IP TIME REASON" line each (dead, blocked or
 # slow), and tried last for bad_hours. Not removed: a relay can be bad for a day or on one ISP only.
 BAD=/etc/lwo/bad
+config_get FAIL_WAIT main failover_wait 10	# seconds before a failed check is repeated
 config_get BAD_HOURS main bad_hours 0	# 0 = off: always the order of the list
 
 unmark() { # ip
@@ -539,7 +540,7 @@ failover() {
 	# second failover started meanwhile stays out.
 	if { data_ok && web_ok; } || {
 		lock || { msg "$BUSY; no action"; return 0; }
-		sleep 10
+		sleep "$FAIL_WAIT"
 		data_ok && web_ok
 	}; then
 		auto_rotate && return 0
